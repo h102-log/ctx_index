@@ -8,6 +8,11 @@ Registered for three hook events (tools/install_hook.py writes the registration)
   Stop                    append the final answer verbatim to that turn's file
   SessionStart[compact]   print a table of contents of the stored turns as additionalContext
 
+Input from a subagent (it carries agent_id) is neither recorded nor indexed. The one exception
+is the subagent's own compaction (SessionStart, source "compact"): the text of the first
+instruction that agent was given is copied once from its transcript into agents/, and only a
+fixed sentence plus that file's path, size and a one-line preview is printed (docs/phase5-report.md).
+
 Everything is kept under ~/.claude/ctx-index/<session_id>/ - the session id alone fixes the
 path; neither the branch nor the working directory is part of it:
 
@@ -15,10 +20,12 @@ path; neither the branch nor the working directory is part of it:
   meta.json           per-turn state, previews and sizes; the index is rendered from this
   compactions.jsonl   one line per compaction (last turn at that moment = next fold segment)
   index.md            snapshot of the last injected index (debugging aid)
-  events.jsonl        one diagnostic line per hook call, without prompt/answer text (EVENT_LOG)
+  agents/agent-<agent_id>.md   first instruction of a subagent that was compacted, verbatim
+  events.jsonl        one diagnostic line per hook call, without prompt/answer text (EVENT_LOG);
+                      calls slower than SLOW_MS also carry per-phase timings and wait counts
   errors.jsonl        exceptions
 
-Contract (docs/phase3-report.md, section 0):
+Contract (docs/phase3-report.md, section 0, and docs/phase5-report.md):
   * The hook does all the recording. The model is never asked to write anything.
   * stdout stays empty except for SessionStart with source == "compact".
   * additionalContext never exceeds MAX_CONTEXT_CHARS, measured in UTF-16 code units.
@@ -37,7 +44,7 @@ import re
 import sys
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # ----------------------------------------------------------------------------- tunables
 MAX_CONTEXT_CHARS = 6000          # cap on hookSpecificOutput.additionalContext
@@ -52,9 +59,18 @@ STAGE1_MINIMAL = True             # stage 1 folds only as many of the newest tur
                                   # (False = fold the whole segment, the literal wording of the spec)
 EVENT_LOG = True                  # write events.jsonl diagnostics; set to False to turn them off
 EVENT_LOG_MAX_BYTES = 8 * 1024 * 1024   # stop appending to one session's events.jsonl beyond this
+SLOW_MS = 100.0                   # events.jsonl lines of calls slower than this carry per-phase timings ("ph")
 BUILTIN_COMMANDS = frozenset(("clear", "compact", "help", "status", "cost", "exit", "quit"))
 HEADER = ("이 세션에서 있었던 턴의 목록입니다. 결과의 요약이 아니며 빠진 것이 있을 수 있습니다. "
           "세부가 필요하면 아래 디렉터리의 해당 턴 파일을 직접 읽으세요.")
+# Second fixed sentence: what a compacted subagent is told about the file holding its first instruction.
+AGENT_HEADER = ("아래 파일은 이 에이전트가 처음 받은 작업 지시의 원문만 담고 있습니다. "
+                "압축 요약에 없는 지시의 세부가 필요하면 전체 기록보다 이 파일을 먼저 읽으세요.")
+AGENT_DIR = "agents"
+AGENT_SCAN_BYTES = 8 << 20        # at most this much of an agent transcript is read to find the instruction
+AGENT_SCAN_ENTRIES = 4000         # at most this many entries of subagents/workflows/ are looked at
+AGENT_FORK_MARK = "<fork-boilerplate>"     # a fork's instruction row starts with this (2.1.337)
+AGENT_FORK_DIRECTIVE = "Your directive: "  # ...and its own instruction follows this
 LOCK_WAIT_SECS = 2.0
 LOCK_STALE_SECS = 30.0
 TAIL_BYTES = 2 * 1024 * 1024
@@ -120,6 +136,35 @@ def to_text(v):
 
 def sha(text):
     return hashlib.sha1(text.strip().encode("utf-8", "replace")).hexdigest()
+
+
+# Per-phase timings of one hook call (info["ph"]). Milliseconds of perf_counter, measured with
+# try/finally only, so that timing can neither change a result nor swallow an exception. They
+# reach events.jsonl only for calls slower than SLOW_MS (log_event) and nothing else.
+def _lap(ph, key, t):
+    """Add the milliseconds since perf_counter() value t to ph[key]."""
+    ph[key] = ph.get(key, 0.0) + (time.perf_counter() - t) * 1000.0
+
+
+def _count(ph, key):
+    ph[key] = ph.get(key, 0) + 1
+
+
+def _timed(ph, key, fn, *args):
+    """fn(*args), its duration added to ph[key] whatever happens inside fn."""
+    t = time.perf_counter()
+    try:
+        return fn(*args)
+    finally:
+        _lap(ph, key, t)
+
+
+def _cpu():
+    """CPU seconds of this process so far, or None where that cannot be read."""
+    try:
+        return time.process_time()
+    except Exception:
+        return None
 
 
 _RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
@@ -347,20 +392,67 @@ def parse_turn_file(data):
     return pid, sections
 
 
-class Store(object):
-    """One session's directory. Use as a context manager: it holds the session lock."""
+def section_bytes(label, ts, body):
+    """One section of a turn file (or an agent file): header line with the body's byte count, then the body."""
+    return ("\n## ◇ %s · %s · %dB\n\n" % (label, ts, len(body))).encode("utf-8") + body + b"\n"
 
-    def __init__(self, sid):
+
+def _replace_file(path, data, ph=None):
+    """Write data to path through a temporary file and os.replace, so that readers see the old
+    file or the new one. Windows can refuse the replace while another process (an editor, a
+    virus scanner) has the target open: retried, then written directly - not atomic, but not lost."""
+    ph = {} if ph is None else ph
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        for i in range(10):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                _count(ph, "rp")
+                time.sleep(0.02 * (i + 1))
+        ph["rpf"] = 1
+        with open(path, "wb") as f:
+            f.write(data)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+class Store(object):
+    """One session's directory. Use as a context manager: it holds the session lock.
+
+    `ph` collects per-phase timings and wait counts for events.jsonl (see _lap); by default the
+    store keeps them to itself."""
+
+    def __init__(self, sid, ph=None):
         self.sid = sid
+        self.ph = {} if ph is None else ph
         self.dir = os.path.join(base_dir(), sid)
         self.turns_dir = os.path.join(self.dir, "turns")
         self.meta_path = os.path.join(self.dir, "meta.json")
         self.lock_path = os.path.join(self.dir, ".lock")
         self.held = False
-        os.makedirs(self.turns_dir, exist_ok=True)
+        t = time.perf_counter()
+        try:
+            os.makedirs(self.turns_dir, exist_ok=True)
+        finally:
+            _lap(self.ph, "lock", t)
 
     # -- lock
     def __enter__(self):
+        t = time.perf_counter()
+        try:
+            return self._acquire()
+        finally:
+            _lap(self.ph, "lock", t)
+
+    def _acquire(self):
         deadline = time.monotonic() + LOCK_WAIT_SECS
         blocked = 0
         while True:
@@ -379,7 +471,9 @@ class Store(object):
                         continue
                 except OSError:
                     pass
+                _count(self.ph, "lk")                 # another hook call holds the lock
             except OSError as e:
+                _count(self.ph, "lkd")                # creating the lock file was refused
                 # Windows reports a lock file that is being deleted right now this way: retry. But a
                 # directory that cannot be written at all is not worth the full wait - the caller's
                 # own write is going to fail and be recorded anyway.
@@ -396,10 +490,13 @@ class Store(object):
     def __exit__(self, *exc):
         if self.held:
             self.held = False
+            t = time.perf_counter()
             try:
                 os.remove(self.lock_path)
             except OSError:
                 pass
+            finally:
+                _lap(self.ph, "rel", t)
         return False
 
     # -- meta
@@ -409,11 +506,19 @@ class Store(object):
                 with open(self.meta_path, "rb") as f:
                     return f.read()
             except PermissionError:                   # Windows: briefly held open by another process
+                _count(self.ph, "rr")
                 if i == 5:
                     raise
                 time.sleep(0.02 * (i + 1))
 
     def load(self):
+        t = time.perf_counter()
+        try:
+            return self._load()
+        finally:
+            _lap(self.ph, "load", t)
+
+    def _load(self):
         try:
             meta = json.loads(self._read_meta().decode("utf-8"))
             if not isinstance(meta, dict) or not isinstance(meta.get("turns"), list):
@@ -486,24 +591,12 @@ class Store(object):
         meta["updated"] = now_iso()
         meta["hook"] = {"version": VERSION, "python": "%d.%d.%d" % sys.version_info[:3], "platform": sys.platform}
         data = json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8")
-        tmp = "%s.tmp%d" % (self.meta_path, os.getpid())
+        self.ph["mb"] = len(data)
+        t = time.perf_counter()
         try:
-            with open(tmp, "wb") as f:
-                f.write(data)
-            for i in range(10):
-                try:
-                    os.replace(tmp, self.meta_path)   # atomic: readers see the old or the new file
-                    return
-                except PermissionError:               # Windows: the target is open in another process
-                    time.sleep(0.02 * (i + 1))
-            with open(self.meta_path, "wb") as f:     # last resort: not atomic, but not lost
-                f.write(data)
+            _replace_file(self.meta_path, data, self.ph)
         finally:
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
+            _lap(self.ph, "save", t)
 
     # -- turn files
     def turn_path(self, n):
@@ -512,14 +605,18 @@ class Store(object):
     def new_turn(self, meta, pid, kind):
         n = (meta["turns"][-1]["n"] + 1) if meta["turns"] else 1
         head_pid = re.sub(r"[^0-9A-Za-z_.:-]", "_", pid)[:80] if pid else "-"
-        while True:
-            head = "<!-- ctx-index | turn %04d | session %s | prompt %s -->\n" % (n, self.sid, head_pid)
-            try:
-                with open(self.turn_path(n), "xb") as f:     # exclusive: never reuse a number that has a file
-                    f.write(head.encode("utf-8"))
-                break
-            except FileExistsError:
-                n += 1
+        t0 = time.perf_counter()
+        try:
+            while True:
+                head = "<!-- ctx-index | turn %04d | session %s | prompt %s -->\n" % (n, self.sid, head_pid)
+                try:
+                    with open(self.turn_path(n), "xb") as f:     # exclusive: never reuse a number that has a file
+                        f.write(head.encode("utf-8"))
+                    break
+                except FileExistsError:
+                    n += 1
+        finally:
+            _lap(self.ph, "write", t0)
         t = {"n": n, "pid": pid, "status": "open", "t0": now_iso(), "t1": now_iso(), "req": "", "ans": "",
              "nreq": 0, "nans": 0, "bytes": 0, "ah": None, "kind": kind}
         meta["turns"].append(t)
@@ -528,14 +625,23 @@ class Store(object):
     def append(self, t, label, text):
         body = text.encode("utf-8")
         ts = now_iso()
-        with open(self.turn_path(t["n"]), "ab") as f:
-            f.write(("\n## ◇ %s · %s · %dB\n\n" % (label, ts, len(body))).encode("utf-8") + body + b"\n")
+        t0 = time.perf_counter()
+        try:
+            with open(self.turn_path(t["n"]), "ab") as f:
+                f.write(section_bytes(label, ts, body))
+        finally:
+            _lap(self.ph, "write", t0)
         t["bytes"] = t.get("bytes", 0) + len(body)
         t["t1"] = ts
+        self.ph["tb"] = t["bytes"]
 
     def append_line(self, name, obj):
-        with open(os.path.join(self.dir, name), "ab") as f:
-            f.write(_jsonl(obj))
+        t = time.perf_counter()
+        try:
+            with open(os.path.join(self.dir, name), "ab") as f:
+                f.write(_jsonl(obj))
+        finally:
+            _lap(self.ph, "write", t)
 
     def last_compaction(self):
         last = None
@@ -829,6 +935,265 @@ def render_index(turns, prev, turns_dir, inflight_pid=None, limit=None, minimal=
     return done(text, "2c")
 
 
+# ----------------------------------------------------------------------------- subagent compaction
+# A subagent's own compaction runs SessionStart with its agent_id (2.1.337: Agent tool subagents,
+# Workflow agents, background agents, forks). The first instruction that agent was given is
+# copied from its transcript into agents/agent-<agent_id>.md once, and the agent is pointed at
+# that file. The transcript is the same undocumented format as above: every failure to find or
+# read it means "no instruction found" and nothing is printed.
+_AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")     # fullmatch only: "$" would let a trailing newline through
+_USER_ROW = re.compile(rb'"type"\s*:\s*"user"')
+_BOUNDARY_ROW = re.compile(rb'"subtype"\s*:\s*"compact_boundary"')
+_FORK_MARK_B = AGENT_FORK_MARK.encode("ascii")
+_SEC_REQUEST_B = SEC_REQUEST.encode("utf-8")
+AGENT_FILE_MAX = 2 * AGENT_SCAN_BYTES                # an agent file larger than this is not read back
+
+
+def _long(path, nt=None):
+    r"""On Windows an absolute path of 248 characters or more gets the \\?\ prefix, so that it can
+    be opened whether long paths are enabled or not (unverified on Windows). Elsewhere: unchanged."""
+    if not (os.name == "nt" if nt is None else nt) or len(path) < 248 or path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):                       # UNC share: \\?\UNC\server\share\...
+        return "\\\\?\\UNC\\" + path[2:].replace("/", "\\")
+    if path[1:3] in (":\\", ":/"):
+        return "\\\\?\\" + path.replace("/", "\\")
+    return path
+
+
+def _base_name(path):
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _usable_path(v):
+    """An absolute path of a .jsonl file, as a str without NUL. Anything else is not used: an empty
+    transcript_path (a session that keeps no transcript) would otherwise become a path relative to
+    the project directory."""
+    return isinstance(v, str) and bool(v) and "\x00" not in v and v.lower().endswith(".jsonl") and os.path.isabs(v)
+
+
+def find_agent_transcript(p, aid):
+    """(path, layout) of the agent's own transcript, or (None, why). Looked for where the CLI writes
+    it: <main transcript without .jsonl>/subagents/agent-<id>.jsonl, or one level deeper under
+    subagents/workflows/<run>/ for a Workflow agent."""
+    name = "agent-%s.jsonl" % aid
+    try:
+        ap = p.get("agent_transcript_path")
+        if _usable_path(ap) and _base_name(ap) == name and os.path.isfile(_long(ap)):
+            return ap, "payload"
+        tp = p.get("transcript_path")
+        if tp is None or tp == "":
+            return None, "no_path"
+        if not _usable_path(tp):
+            return None, "bad_path"
+        if _base_name(tp) == name and os.path.isfile(_long(tp)):
+            return tp, "tp"
+        sub = os.path.join(os.path.splitext(tp)[0], "subagents")
+        flat = os.path.join(sub, name)
+        if os.path.isfile(_long(flat)):
+            return flat, "flat"
+        wf = os.path.join(sub, "workflows")
+        seen = 0
+        with os.scandir(_long(wf)) as it:
+            for e in it:
+                seen += 1
+                if seen > AGENT_SCAN_ENTRIES:
+                    return None, "capped"
+                if e.is_dir(follow_symlinks=False):       # a linked directory is not entered
+                    cand = os.path.join(wf, e.name, name)
+                    if os.path.isfile(_long(cand)):
+                        return cand, "workflow"
+        return None, "not_found"
+    except FileNotFoundError:
+        return None, "not_found"
+    except (OSError, ValueError, TypeError):
+        return None, "error"
+
+
+def _json_row(line):
+    try:
+        e = json.loads(line.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    return e if isinstance(e, dict) else None
+
+
+def _own_user_row(e, aid):
+    """A user row the agent itself was given: its own id (or no id on a sidechain row), not a summary."""
+    if e is None or e.get("type") != "user" or e.get("isCompactSummary"):
+        return False
+    a = e.get("agentId")
+    return a == aid if a is not None else e.get("isSidechain") is True
+
+
+def _row_text(e):
+    """Text of a row: the string content, or the text blocks joined by newlines (tool results and
+    images are not text and are left out)."""
+    c = _message(e).get("content")
+    return to_text(c) if isinstance(c, (str, list)) else ""
+
+
+def _is_fork_text(text):
+    return text.lstrip().startswith(AGENT_FORK_MARK)
+
+
+def first_instruction(path, aid, fork=False):
+    """([text, ...], None): the first instruction the agent was given, one text per row; or (None, why).
+
+    Read back the way the CLI reads it: the leading run of the agent's own user rows, from the
+    first one (a meta row for a forked skill) through the non-meta user rows right after it (a
+    Workflow agent can get a relayed user request and a shared head before its own task). Rows
+    before it (fork-context-ref, the parent's copied messages, attachments) are skipped. A fork's
+    instruction is the last own user row that starts with <fork-boilerplate>: the scan goes on for
+    it when the agent is a fork, or its run starts with that mark or holds no text. Reading stops
+    at a line still being written, at the first compaction boundary after the instruction, and
+    after AGENT_SCAN_BYTES; a row that does not fit that budget is not cut but given up on.
+    """
+    budget = AGENT_SCAN_BYTES
+    run, state, fork_text = [], "before", None      # state: before -> run -> after
+    try:
+        f = open(_long(path), "rb")
+    except (OSError, ValueError):
+        return None, "unreadable"
+    with f:
+        while True:
+            try:
+                line = f.readline(budget + 1)
+            except (OSError, ValueError):
+                break
+            if not line:
+                break
+            if len(line) > budget:
+                if state != "after":
+                    return None, "too_big"
+                break
+            if not line.endswith(b"\n"):                 # still being written
+                break
+            budget -= len(line)
+            boundary = bool(_BOUNDARY_ROW.search(line))
+            if state == "after":                         # only a fork's own instruction row is looked for now
+                if not boundary and _FORK_MARK_B not in line:
+                    continue
+                e = _json_row(line)
+            else:
+                e = _json_row(line) if boundary or _USER_ROW.search(line) else None
+            if boundary and e is not None and e.get("type") == "system" and e.get("subtype") == "compact_boundary":
+                if state == "before":
+                    continue                             # a copied boundary ahead of the agent's own rows
+                if state == "run":
+                    state = "after"
+                    if not (fork or not any(t.strip() for t in run) or _is_fork_text(run[0])):
+                        break
+                if fork_text is not None:
+                    break
+                continue
+            own = _own_user_row(e, aid)
+            if state == "before":
+                if own:
+                    text = _row_text(e)
+                    run.append(text)
+                    fork_text = text if _is_fork_text(text) else fork_text
+                    state = "run"
+                continue
+            if state == "run":
+                if own and not e.get("isMeta"):
+                    text = _row_text(e)
+                    run.append(text)
+                    fork_text = text if _is_fork_text(text) else fork_text
+                    continue
+                state = "after"
+                if not (fork or not any(t.strip() for t in run) or _is_fork_text(run[0])):
+                    break
+            if own:
+                text = _row_text(e)
+                if _is_fork_text(text):
+                    fork_text = text
+    if state == "before":
+        return None, "empty"
+    forkish = fork or not any(t.strip() for t in run) or _is_fork_text(run[0])
+    texts = [fork_text] if forkish and fork_text is not None else [t for t in run if t.strip()]
+    return (texts, None) if texts else (None, "empty")
+
+
+def agent_preview(text):
+    """Preview of an instruction without the frame the CLI put around it: a fork's boilerplate, or
+    the header line of a Workflow task."""
+    t = text
+    if _is_fork_text(t):
+        end = t.find("</fork-boilerplate>")
+        i = t.find(AGENT_FORK_DIRECTIVE, max(end, 0))
+        if i >= 0:
+            t = t[i + len(AGENT_FORK_DIRECTIVE):]
+        elif end >= 0:
+            t = t[end + len("</fork-boilerplate>"):]
+    else:
+        lines = t[:PREVIEW_SCAN_CHARS].split("\n")
+        k = 0
+        while k < len(lines) and lines[k].lstrip().startswith("[Workflow harness"):
+            k += 1
+        if k:
+            t = "\n".join(lines[k:])
+    return cut(request_preview(t), REQ_PREVIEW_CHARS)
+
+
+def agent_pointer(path, nbytes, preview):
+    """The injected text: AGENT_HEADER and one line with the file's path, size and preview. The
+    preview goes first when space is short; None when even the bare line would not fit - the path
+    is never cut, a cut path would point nowhere."""
+    line = "파일: %s (%s)" % (path, fmt_size(nbytes))
+    for tail in ((" | " + preview) if preview else "", ""):
+        text = AGENT_HEADER + "\n" + line + tail
+        if ulen(text) <= MAX_CONTEXT_CHARS:
+            return text
+    return None
+
+
+def _agent_type(v):
+    """agent_type as one plain word for the file header and events.jsonl ("-" when missing)."""
+    return re.sub(r"[^0-9A-Za-z_.:@+-]", "_", v)[:80] if isinstance(v, str) and v else "-"
+
+
+def agent_file_bytes(aid, sid, atype, bodies):
+    ts = now_iso()
+    head = "<!-- ctx-index | agent %s | session %s | type %s -->\n" % (aid, sid, atype)
+    return head.encode("utf-8") + b"".join(section_bytes(SEC_REQUEST, ts, b) for b in bodies)
+
+
+def agent_sections(data, aid):
+    """Section bodies of an agent file exactly as agent_file_bytes() wrote it for `aid`; None for
+    anything else (a file cut short, one written for another agent, an edited one)."""
+    nl = data.find(b"\n")
+    head = data[:nl + 1] if nl >= 0 else b""
+    if not head.startswith(("<!-- ctx-index | agent %s | " % aid).encode("ascii")) or not head.endswith(b" -->\n"):
+        return None
+    bodies, pos = [], len(head)
+    while pos < len(data):
+        m = _SECTION.match(data, pos)
+        ms = _SECTION_SIZE.search(m.group(2)) if m and m.group(1) == _SEC_REQUEST_B else None
+        if ms is None:
+            return None
+        end = m.end() + int(ms.group(1))
+        if data[end:end + 1] != b"\n":
+            return None
+        bodies.append(data[m.end():end])
+        pos = end + 1
+    return bodies or None
+
+
+def read_agent_file(path, aid):
+    """(bodies, "existing") for a complete agent file; (None, "new") when there is none; (None, "bad")
+    when there is one that cannot be used as it is."""
+    try:
+        with open(_long(path), "rb") as f:
+            data = f.read(AGENT_FILE_MAX + 1)
+    except FileNotFoundError:
+        return None, "new"
+    except (OSError, ValueError):
+        return None, "bad"
+    bodies = agent_sections(data, aid) if len(data) <= AGENT_FILE_MAX else None
+    return (bodies, "existing") if bodies else (None, "bad")
+
+
 # ----------------------------------------------------------------------------- event handlers
 def find_turn(turns, pid):
     for t in reversed(turns):
@@ -846,10 +1211,11 @@ def on_prompt(p, info):
     pid = pid_of(p)
     tp = p.get("transcript_path")
     sid = session_of(p)
+    ph = info.setdefault("ph", {})
     if not isinstance(p.get("prompt"), str):
         log_error("schema", "UserPromptSubmit without a string 'prompt' (type %s); recorded what could be read"
                   % type(p.get("prompt")).__name__, sid)
-    with Store(sid) as st:
+    with Store(sid, ph) as st:
         meta = st.load()
         last = meta["turns"][-1] if meta["turns"] else None
         if pid and last is not None and last.get("pid") == pid:
@@ -862,7 +1228,7 @@ def on_prompt(p, info):
             # A fresh prompt is not in the transcript yet when this hook runs (verified on 2.1.332).
             # If the transcript already holds a request for this prompt_id, the prompt was typed while a
             # turn the hook never saw start (one taken from the input queue) was running.
-            running = prompt_request(tp, pid, meta.get("tx")) if pid else ""
+            running = _timed(ph, "txr", prompt_request, tp, pid, meta.get("tx")) if pid else ""
             if running.strip() and running.strip() != prompt.strip():
                 t, act = st.new_turn(meta, pid, "recovered"), "recovered_turn"
                 st.append(t, SEC_REQUEST_RECOVERED, running)
@@ -875,7 +1241,7 @@ def on_prompt(p, info):
                 st.append(t, SEC_REQUEST, prompt)
                 t["nreq"] = 1
                 t["req"] = request_preview(prompt)
-        meta["tx"] = tx_size(tp) or meta.get("tx")
+        meta["tx"] = _timed(ph, "txr", tx_size, tp) or meta.get("tx")
         st.save(meta)
     info.update(act=act, turn=t["n"], kind=t.get("kind"))
 
@@ -883,13 +1249,14 @@ def on_prompt(p, info):
 def on_stop(p, info):
     pid = pid_of(p)
     tp = p.get("transcript_path")
+    ph = info.setdefault("ph", {})
     answer = to_text(p.get("last_assistant_message"))
     src = "payload"
     if not answer.strip():                            # key omitted when the last message has no text
-        answer = last_assistant_text(tail_entries(tp), pid)
+        answer = last_assistant_text(_timed(ph, "txr", tail_entries, tp), pid)
         src = "transcript" if answer.strip() else "none"
     info.update(src=src, chars=len(answer))
-    with Store(session_of(p)) as st:
+    with Store(session_of(p), ph) as st:
         meta = st.load()
         turns = meta["turns"]
         target = None
@@ -907,7 +1274,7 @@ def on_stop(p, info):
             if h and not pid and h == meta.get("last_ans"):
                 info["act"] = "duplicate_answer"      # repeated Stop: must not become a turn of its own
                 return
-            req = prompt_request(tp, pid, meta.get("tx")) if pid else ""
+            req = _timed(ph, "txr", prompt_request, tp, pid, meta.get("tx")) if pid else ""
             if not h and not req.strip():
                 info["act"] = "noop"
                 return
@@ -928,9 +1295,14 @@ def on_stop(p, info):
         else:
             act = act or ("duplicate_answer" if h else "no_answer")
         target["status"] = "done"
-        meta["tx"] = tx_size(tp) or meta.get("tx")
+        meta["tx"] = _timed(ph, "txr", tx_size, tp) or meta.get("tx")
         st.save(meta)
     info.update(act=act, turn=target["n"], kind=target.get("kind"))
+
+
+def _write_snapshot(path, text, r):
+    with open(path, "wb") as f:
+        f.write((text + "\n\n<!-- %s -->\n" % json.dumps(r, ensure_ascii=False)).encode("utf-8"))
 
 
 def on_session_start(p, info):
@@ -940,19 +1312,19 @@ def on_session_start(p, info):
         info["act"] = "noop"
         return None
     pid = pid_of(p)
-    with Store(session_of(p)) as st:
+    ph = info.setdefault("ph", {})
+    with Store(session_of(p), ph) as st:
         meta = st.load()
         added = st.reconcile(meta)
         turns = meta["turns"]
         prev = st.last_compaction()                                   # 1) previous boundary first
-        text, r = render_index(turns, prev, st.turns_dir, pid)        # 2) render
+        text, r = _timed(ph, "render", render_index, turns, prev, st.turns_dir, pid)   # 2) render
         if ulen(text) > MAX_CONTEXT_CHARS:
             text = hard_cut(text, MAX_CONTEXT_CHARS)
         # The snapshot and the boundary are bookkeeping: a failure there (a file locked by an editor,
         # say) is recorded but must not cost the injection itself.
         try:
-            with open(os.path.join(st.dir, "index.md"), "wb") as f:   # snapshot, overwritten every time
-                f.write((text + "\n\n<!-- %s -->\n" % json.dumps(r, ensure_ascii=False)).encode("utf-8"))
+            _timed(ph, "write", _write_snapshot, os.path.join(st.dir, "index.md"), text, r)   # overwritten every time
         except Exception as e:
             log_error("index", "index.md snapshot not written (%r)" % (e,), st.sid)
         last = turns[-1] if turns else None                           # 3) record this boundary
@@ -976,9 +1348,64 @@ def on_session_start(p, info):
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
 
 
+def on_agent_compact(p, info):
+    """SessionStart(compact) of a subagent: point it at the verbatim text of its first instruction.
+
+    The text is copied from the agent's transcript into agents/agent-<agent_id>.md the first time
+    and reused afterwards. Nothing of the main session is touched - no session lock, no meta.json,
+    no compaction boundary, no index.md - so the main index and its fold segments stay as they are.
+    """
+    ph = info.setdefault("ph", {})
+    aid = p.get("agent_id")
+    if not isinstance(aid, str) or not _AGENT_ID.fullmatch(aid):
+        info["act"] = "agent_bad_id"
+        return None
+    sid = session_of(p)
+    atype = _agent_type(p.get("agent_type"))
+    info.update(aid=aid, atype=atype)
+    path = os.path.join(base_dir(), sid, AGENT_DIR, "agent-%s.md" % aid)
+    bodies, state = _timed(ph, "load", read_agent_file, path, aid)
+    data = None
+    if bodies is None:
+        if state == "bad":
+            info["afile"] = "bad"
+        tx, layout = _timed(ph, "txr", find_agent_transcript, p, aid)
+        if tx is None:
+            info.update(act="agent_no_transcript", why=layout)
+            return None
+        info["layout"] = layout
+        texts, why = _timed(ph, "txr", first_instruction, tx, aid, p.get("agent_type") == "fork")
+        if texts is None:
+            info.update(act="agent_no_instruction", why=why)
+            return None
+        bodies = [t.encode("utf-8") for t in texts]
+        data = agent_file_bytes(aid, sid, atype, bodies)
+    else:
+        info["afile"] = "existing"
+    text = agent_pointer(path, sum(len(b) for b in bodies), agent_preview(bodies[-1].decode("utf-8", "replace")))
+    if text is None:
+        info.update(act="agent_too_long", why="cap")
+        return None
+    if data is not None:
+        t = time.perf_counter()
+        try:
+            os.makedirs(_long(os.path.dirname(path)), exist_ok=True)
+            _replace_file(_long(path), data, ph)
+        finally:
+            _lap(ph, "write", t)
+        info["afile"] = "repaired" if state == "bad" else "new"
+    info.update(act="agent_inject", out=len(text), utf16=ulen(text))
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+
+
 def dispatch(p, info):
     ev = p.get("hook_event_name")
-    if p.get("agent_id"):                 # subagent context: no recording, no injection
+    if p.get("agent_id"):                 # subagent context: nothing is recorded or indexed...
+        if ev == "SessionStart":
+            src = p.get("source")
+            info["source"] = src if isinstance(src, str) else None
+            if src == "compact":          # ...but its own compaction points it at its first instruction
+                return on_agent_compact(p, info)
         info["act"] = "skip_agent"
         return None
     if ev == "UserPromptSubmit":
@@ -996,10 +1423,36 @@ def dispatch(p, info):
     return None
 
 
+_PH_KEYS = ("lock", "lk", "lkd", "load", "rr", "txr", "write", "tb", "save", "rp", "rpf", "mb", "render", "rel")
+
+
+def _ph_record(info):
+    """The "ph" object of a slow call: start time (ms), CPU ms, then the phases, wait counts and
+    sizes collected in info["ph"]. Numbers only (t0 aside); zero values are left out."""
+    out = {}
+    w0, c0, c1 = info.get("_w0"), info.get("_c0"), _cpu()
+    try:
+        out["t0"] = datetime.datetime.fromtimestamp(w0).astimezone().isoformat(timespec="milliseconds")
+    except Exception:
+        pass
+    if isinstance(c0, float) and isinstance(c1, float) and round((c1 - c0) * 1000.0, 1) > 0:
+        out["cpu"] = round((c1 - c0) * 1000.0, 1)
+    ph = info.get("ph")
+    if isinstance(ph, dict):
+        for k in _PH_KEYS:
+            v = ph.get(k)
+            v = round(v, 1) if isinstance(v, float) else v
+            # finite positive numbers only (v - v is 0 except for inf and nan)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v - v == 0 and v > 0:
+                out[k] = v
+    return out
+
+
 def log_event(p, info, ms):
     """One line of diagnostics per hook call: what arrived and what the hook did with it.
-    Holds key names, sizes and ids only - never prompt or answer text - and never creates a
-    session directory by itself."""
+    Holds key names, sizes and ids only - never prompt or answer text, never a path - and never
+    creates a session directory by itself. A call slower than SLOW_MS also gets "ph": where the
+    time went (lock wait, meta read, transcript read, writes, meta save, render, lock release)."""
     try:
         sdir = os.path.join(base_dir(), session_of(p))
         if not os.path.isdir(sdir):
@@ -1016,7 +1469,8 @@ def log_event(p, info, ms):
         pid = pid_of(p)
         if pid:
             rec["pid"] = pid[:80]
-        for k in ("turn", "kind", "src", "chars", "source", "stage", "out", "utf16", "folded", "turns", "err"):
+        for k in ("turn", "kind", "src", "chars", "source", "stage", "out", "utf16", "folded", "turns", "err",
+                  "aid", "atype", "afile", "layout", "why"):
             if info.get(k) is not None:
                 rec[k] = info[k]
         if ev == "Stop":
@@ -1025,6 +1479,10 @@ def log_event(p, info, ms):
             rec["agent"] = True
         rec["tx"] = tx_size(p.get("transcript_path"))
         rec["keys"] = sorted(str(k)[:60] for k in list(p.keys())[:80])
+        if rec["ms"] > SLOW_MS:
+            ph = _ph_record(info)
+            if ph:
+                rec["ph"] = ph
         with open(path, "ab") as f:
             f.write(json.dumps(rec).encode("ascii") + b"\n")
     except BaseException:
@@ -1034,7 +1492,7 @@ def log_event(p, info, ms):
 def handle(p):
     """Process one hook payload (a dict). Returns the text for stdout, or None for no output."""
     t0 = time.perf_counter()
-    info = {"act": None}
+    info = {"act": None, "ph": {}, "_w0": time.time(), "_c0": _cpu()}
     try:
         return dispatch(p, info)
     except BaseException as e:

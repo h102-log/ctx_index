@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -242,6 +243,93 @@ def write_transcript(path, entries):
         for e in entries:
             f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
     return path
+
+
+# ---------------------------------------------------------------- subagents (2.1.337 shapes, lab/probe)
+AID = "a0f1e2d3c4b5a6978"          # the CLI's agent id form: "a" + 16 hex digits
+
+
+def agent_compact(transcript_path, aid=AID, sid=SID, agent_type="general-purpose", **kw):
+    """SessionStart(compact) of a subagent, with the key set captured from 2.1.337: the main
+    session's id and transcript path, plus agent_id and agent_type (no agent_transcript_path)."""
+    p = {"session_id": sid, "transcript_path": transcript_path, "cwd": "/work/proj", "hook_event_name": "SessionStart",
+         "source": "compact", "agent_id": aid, "agent_type": agent_type, "model": "claude-test", "prompt_id": "pa1"}
+    p.update(kw)
+    return {k: v for k, v in p.items() if v is not NOTHING}
+
+
+def ag_user(content, aid=AID, **kw):
+    """A user row of an agent transcript: every row there carries isSidechain true and the agent id."""
+    e = {"parentUuid": None, "isSidechain": True, "agentId": aid, "type": "user", "promptId": "pa1",
+         "message": {"role": "user", "content": content}}
+    e.update(kw)
+    return {k: v for k, v in e.items() if v is not NOTHING}
+
+
+def ag_row(kind, aid=AID, **kw):
+    """Any other row of an agent transcript: "assistant", "attachment", "boundary" (compact_boundary),
+    "summary" (the compaction summary), or a raw type name."""
+    if kind == "assistant":
+        e = {"type": "assistant", "message": {"id": "m1", "role": "assistant", "model": "claude-test",
+                                              "content": [{"type": "text", "text": "작업 중입니다."}]}}
+    elif kind == "boundary":
+        e = {"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted", "isMeta": False}
+    elif kind == "summary":
+        e = {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "요약입니다."}}
+    elif kind == "attachment":
+        e = {"type": "attachment", "attachment": {"type": "skill_listing", "content": "skills"}}
+    else:
+        e = {"type": kind}
+    e.update({"parentUuid": "x", "isSidechain": True, "agentId": aid})
+    e.update(kw)
+    return {k: v for k, v in e.items() if v is not NOTHING}
+
+
+def agent_rows(instruction, aid=AID, compacted=True):
+    """A plain Agent tool subagent: instruction, attachments, a few rounds, its own compaction."""
+    rows = [ag_user(instruction, aid), ag_row("attachment", aid), ag_row("attachment", aid), ag_row("assistant", aid),
+            ag_user([{"type": "tool_result", "tool_use_id": "t1", "content": "결과"}], aid), ag_row("assistant", aid)]
+    if compacted:
+        rows += [ag_row("boundary", aid), ag_row("summary", aid), ag_row("assistant", aid)]
+    return rows
+
+
+def agent_transcript_path(main_tp, aid=AID, run=None):
+    """Where the CLI keeps an agent's transcript: <main without .jsonl>/subagents/[workflows/<run>/]agent-<id>.jsonl."""
+    d = os.path.join(os.path.splitext(main_tp)[0], "subagents")
+    if run:
+        d = os.path.join(d, "workflows", run)
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "agent-%s.jsonl" % aid)
+
+
+# ---------------------------------------------------------------- a clock for the latency tests
+class FakeClock(object):
+    """Stands in for the hook module's `time`: perf_counter and monotonic read a virtual clock,
+    sleep(s) only advances it (and calls on_sleep(number of sleeps so far)); everything else is
+    the real time module. Install with mock.patch.object(ci, "time", clock)."""
+
+    def __init__(self, on_sleep=None, step=0.0):
+        self.now = 1000.0
+        self.sleeps = []
+        self.on_sleep = on_sleep
+        self.step = step                   # added on every perf_counter() read: makes any phase "take" time
+
+    def perf_counter(self):
+        self.now += self.step
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.now += s
+        if self.on_sleep:
+            self.on_sleep(len(self.sleeps))
+
+    def __getattr__(self, name):
+        return getattr(time, name)
 
 
 # ---------------------------------------------------------------- replay of captured payloads

@@ -2,8 +2,10 @@
 """Tests for tools/ctx_index_measure.py (completion criterion c).
 
 Synthetic transcripts with a known number of references are scanned and the counts are
-compared with the expected values, tool by tool and session by session.
+compared with the expected values, tool by tool and session by session. The phase 5 rules
+(docs/phase5-report.md) have classes of their own: Rules, AgentLayout, Exclusion, AgentRecords.
 """
+import datetime
 import json
 import os
 import shutil
@@ -241,12 +243,14 @@ class Counting(unittest.TestCase):
         self.assertEqual(self.totals(res), want_total)
         # the same numbers written out, so that a mistake in the table above cannot hide a mistake in the script
         self.assertEqual(self.totals(res), {"turns": {"main": 16, "sub": 1}, "transcript": {"main": 4, "sub": 1},
-                                            "ctx_other": {"main": 3, "sub": 0}})
+                                            "ctx_other": {"main": 3, "sub": 0}, "agents": {"main": 0, "sub": 0}})
         self.assertEqual(res["by_tool"], want_by_tool)
         flat = dict((tool, tuple(v[c]["main"] + v[c]["sub"] for c in measure.CATEGORIES)) for tool, v in res["by_tool"].items())
-        self.assertEqual(flat, {"Read": (5, 1, 1), "Grep": (2, 0, 0), "Glob": (1, 0, 0), "Bash": (2, 3, 1), "PowerShell": (1, 1, 0),
-                                "mcp__fs__read_files": (1, 0, 0), "Write(text)": (1, 0, 0), "Edit": (1, 0, 0), "Agent": (1, 0, 0),
-                                "WeirdTool": (2, 0, 0), "Write": (0, 0, 1)})
+        self.assertEqual(flat, {"Read": (5, 1, 1, 0), "Grep": (2, 0, 0, 0), "Glob": (1, 0, 0, 0), "Bash": (2, 3, 1, 0),
+                                "PowerShell": (1, 1, 0, 0), "mcp__fs__read_files": (1, 0, 0, 0), "Write(text)": (1, 0, 0, 0),
+                                "Edit": (1, 0, 0, 0), "Agent": (1, 0, 0, 0), "WeirdTool": (2, 0, 0, 0), "Write": (0, 0, 1, 0)})
+        self.assertEqual(res["turns_by_wildcard"], {"main": 0, "sub": 0})
+        self.assertEqual((res["files_workflow"], res["files_other"], res["agent_compact_boundaries"]), (0, 0, 0))
 
     def test_c_counts_per_session_and_tool_calls(self):
         res = self.scan()
@@ -281,7 +285,8 @@ class Counting(unittest.TestCase):
         res = self.scan(subagents=False)
         self.assertEqual(res["files"], {"main": 3, "sub": 0})
         self.assertEqual(self.totals(res), {"turns": {"main": 16, "sub": 0}, "transcript": {"main": 4, "sub": 0},
-                                            "ctx_other": {"main": 3, "sub": 0}})
+                                            "ctx_other": {"main": 3, "sub": 0}, "agents": {"main": 0, "sub": 0}})
+        self.assertIsNone(res["agent_compact_boundaries"])                 # cannot be counted without the agent files
 
     def test_c_sidechain_entries_inside_a_main_transcript_count_as_subagent(self):
         d = tempfile.mkdtemp(prefix="ctxidx-side-")
@@ -452,7 +457,14 @@ class Report(unittest.TestCase):
         cp = self.run_cli("--json")
         self.assertEqual((cp.returncode, cp.stderr), (0, b""))
         rep = json.loads(cp.stdout.decode("utf-8"))
-        self.assertEqual(rep["references"], {"turns": {"main": 16, "sub": 1}, "transcript": {"main": 4, "sub": 1}, "ctx_other": {"main": 3, "sub": 0}})
+        self.assertEqual(rep["references"], {"turns": {"main": 16, "sub": 1}, "transcript": {"main": 4, "sub": 1},
+                                             "ctx_other": {"main": 3, "sub": 0}, "agents": {"main": 0, "sub": 0}})
+        self.assertEqual(rep["references_detail"], {"turns_by_wildcard": {"main": 0, "sub": 0}})
+        self.assertEqual((rep["transcripts"]["files"], rep["transcripts"]["files_workflow"], rep["transcripts"]["files_other"]),
+                         ({"main": 3, "sub": 1}, 0, 0))
+        self.assertEqual((rep["agents"]["sessions"], rep["agents"]["cli_boundaries"]), ([], 0))
+        self.assertEqual((rep["hook"]["slow"]["n"], sorted(rep["hook"]["ms_by_act"])), (0, ["answer", "inject", "new_turn"]))
+        self.assertIsNone(rep["meta"]["exclude"])
         self.assertEqual(rep["transcripts"]["tool_calls"], {"main": 29, "sub": 3})
         self.assertEqual(rep["transcripts"]["duplicates"], 3)
         rows = dict((r["session"], r) for r in rep["sessions"])
@@ -472,10 +484,17 @@ class Report(unittest.TestCase):
         self.assertIn("턴 파일 (ctx-index/…/turns/) 16 1 17", lines)
         self.assertIn("트랜스크립트 (.claude/projects/….jsonl) 4 1 5", lines)
         self.assertIn("ctx-index 기타 (meta.json 등) 3 0 3", lines)
+        self.assertIn("에이전트 지시 파일 (ctx-index/…/agents/) 0 0 0", lines)
         self.assertIn("전체 도구 호출 29 3 32", lines)
-        self.assertIn("Read 5 1 1", lines)
-        self.assertIn("Bash 2 3 1", lines)
-        self.assertIn("Write(text) 1 0 0", lines)
+        self.assertIn("도구 턴 파일 트랜스크립트 ctx-index 기타 에이전트 지시 파일", lines)
+        self.assertIn("Read 5 1 1 0", lines)
+        self.assertIn("Bash 2 3 1 0", lines)
+        self.assertIn("Write(text) 1 0 0 0", lines)
+        self.assertIn("읽은 파일: 메인 트랜스크립트 3개, 서브에이전트 트랜스크립트 1개(Workflow 에이전트 0개 포함), "
+                      "그 밖의 JSONL 0개(읽지 않음) · 세션 2개", lines)
+        self.assertIn("100ms를 넘은 훅 호출: 없음", lines)
+        self.assertIn("[5] 에이전트 압축 (서브에이전트 · Workflow 에이전트, 부모 세션별)", lines)
+        self.assertNotIn("턴 파일 중 경로에 turns가 없는 호출", text)
         self.assertIn("주입이 있었던 세션 1개 중 턴 파일을 참조한 세션: 1개", lines)
         self.assertIn("%s 2 1 2 1 16 8 5 0" % S1, lines)
         self.assertIn("%s 1 0 0 0 1 1 0 0" % S2, lines)
@@ -505,6 +524,13 @@ class Report(unittest.TestCase):
         rep = json.loads(self.run_cli("--json", "--days", "0.0001").stdout.decode("utf-8"))
         self.assertEqual(rep["references"]["turns"], {"main": 0, "sub": 0})
         self.assertEqual(self.run_cli("--since", "not-a-date").returncode, 2)
+        rep = json.loads(self.run_cli("--json", "--since", "2026-11-25T00:00", "--until", "2026-11-26 00:00").stdout.decode("utf-8"))
+        self.assertEqual(rep["references"]["turns"], {"main": 1, "sub": 0})          # a time without seconds is a time
+        for opt, bad in (("--since", "2026-11-25T13"), ("--since", "2026-11-25T13:00+09"), ("--until", "2026-11-25T13:00+09:75"),
+                         ("--until", "2026-11-25x")):
+            cp = self.run_cli(opt, bad)
+            self.assertEqual((cp.returncode, cp.stdout), (2, b""), bad)          # not read as a bare date any more
+            self.assertIn(opt.encode("ascii"), cp.stderr)
         one = os.path.join(self.projects, "-w-proj", S2 + ".jsonl")
         rep = json.loads(self.run_cli("--json", one).stdout.decode("utf-8"))
         self.assertEqual(rep["transcripts"]["files"], {"main": 1, "sub": 0})
@@ -526,6 +552,461 @@ class Report(unittest.TestCase):
 
     def test_c_display_width(self):
         self.assertEqual([measure.display_width(x) for x in ("abc", "한글", "a한b", "…", "")], [3, 4, 4, 1, 0])
+
+
+# =============================================================================== phase 5
+NIXROOT = "/home/u/.claude/ctx-index"
+WINROOT = "C:\\Users\\me\\.claude\\ctx-index"
+S3 = "cccccccc-3333-4333-8333-333333333333"
+S4 = "dddddddd-4444-4444-8444-444444444444"
+
+
+def write_jsonl(path, rows):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        for e in rows:
+            f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+    return path
+
+
+def boundary(sid, ts, uuid=None, **kw):
+    e = {"type": "system", "subtype": "compact_boundary", "sessionId": sid, "timestamp": ts, "content": "Conversation compacted"}
+    if uuid:
+        e["uuid"] = uuid
+    e.update(kw)
+    return e
+
+
+def call(cid, tool, inp, sid, ts, **kw):
+    return assistant(sid, [{"type": "tool_use", "id": cid, "name": tool, "input": inp}], ts, **kw)
+
+
+def snapshot(root):
+    out = {}
+    for d, _dirs, files in os.walk(root):
+        for n in files:
+            p = os.path.join(d, n)
+            with open(p, "rb") as f:
+                out[p] = (os.path.getmtime(p), f.read())
+    return out
+
+
+def run_measure(*args, **kw):
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    env.update(kw.get("env") or {})
+    return subprocess.run([sys.executable, SCRIPT] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+
+def text_lines(cp):
+    return [" ".join(line.split()) for line in cp.stdout.decode("utf-8").split("\n")]
+
+
+class Rules(unittest.TestCase):
+    """The rules added in phase 5, one call or one value at a time."""
+
+    def cats(self, tool, inp):
+        got, _label, _files, _writes, via = measure.classify_detail(tool, inp)
+        return sorted(k for k, v in got.items() if v), via
+
+    def test_c_md_wildcards_next_to_ctx_index_count_as_turn_lookups(self):
+        hits = [("Grep", {"pattern": "retry", "path": NIXROOT, "glob": "**/*.md"}),
+                ("Grep", {"pattern": "retry", "path": WIN, "glob": "*.md", "output_mode": "content"}),
+                ("Glob", {"pattern": "**/*.md", "path": "~/.claude/ctx-index"}),
+                ("Glob", {"pattern": "*.md", "path": WINROOT + "\\" + S1}),
+                ("Bash", {"command": 'rg -n -g "*.md" retry ~/.claude/ctx-index'}),
+                ("Bash", {"command": "grep -rn retry --include=*.md ~/.claude/ctx-index/%s" % S1}),
+                ("Bash", {"command": "find ~/.claude/ctx-index -name \\*.md | xargs grep -l retry"}),
+                ("Bash", {"command": "rg retry %s -g '**/*.md'" % NIX}),
+                ("PowerShell", {"command": "Get-ChildItem %s -Filter *.md -Recurse | Select-String retry" % WINROOT}),
+                ("Bash", {"command": "ls ~/.claude/ctx-index/**/*.MD"})]
+        for tool, inp in hits:
+            self.assertEqual(self.cats(tool, inp), (["turns"], "wildcard"), (tool, inp))
+        misses = [("Bash", {"command": "cat ~/.claude/ctx-index/%s/*.md" % S1}),      # <dir>/*.md: that is index.md there
+                  ("Bash", {"command": "rg -g '!*.md' retry ~/.claude/ctx-index"}),
+                  ("Glob", {"pattern": "*.mdx", "path": NIXROOT}),
+                  ("Glob", {"pattern": "*.md-old", "path": NIXROOT}),
+                  ("Bash", {"command": "ls ~/.claude/ctx-index/x*.md"})]
+        for tool, inp in misses:
+            self.assertEqual(self.cats(tool, inp), (["ctx_other"], None), (tool, inp))
+        self.assertEqual(self.cats("Grep", {"pattern": "x", "path": "/work", "glob": "**/*.md"}), ([], None))
+        self.assertEqual(self.cats("Read", {"file_path": NIX + "/turns/0001.md"}), (["turns"], "path"))
+        self.assertEqual(measure.classify_call("Grep", {"pattern": "x", "path": NIXROOT, "glob": "**/*.md"})[2], [])
+
+    def test_c_grep_over_the_ctx_index_directory_counts_as_turn_lookups(self):
+        for path in (NIXROOT, NIXROOT + "/", NIX, NIX + "/", WINROOT, WIN, WIN + "\\", "~/.claude/ctx-index",
+                     "%USERPROFILE%\\.claude\\CTX-INDEX\\" + S1, " " + NIX + " "):
+            self.assertEqual(self.cats("Grep", {"pattern": "retry", "path": path, "-n": True}), (["turns"], "grep"), path)
+            self.assertEqual(self.cats("Grep", {"pattern": "retry", "path": path, "glob": "*.json"}), (["ctx_other"], None), path)
+            self.assertEqual(self.cats("Grep", {"pattern": "retry", "path": path, "type": "json"}), (["ctx_other"], None), path)
+            self.assertEqual(self.cats("Bash", {"command": "grep -rn retry " + path}), (["ctx_other"], None), path)
+        for path in (NIX + "/meta.json", NIX + "/index.md", NIX + "/" + S1):           # a file, or two levels down
+            self.assertEqual(self.cats("Grep", {"pattern": "retry", "path": path}), (["ctx_other"], None), path)
+        self.assertEqual(self.cats("Grep", {"pattern": "retry", "path": NIX + "/agents"}), (["agents"], None))
+        self.assertEqual(self.cats("Grep", {"pattern": "retry", "path": "/home/u/.claude/ctx-index-old"}), ([], None))
+        self.assertEqual(self.cats("Grep", {"pattern": "retry", "path": 5}), ([], None))
+        self.assertEqual(self.cats("Grep", ["retry", NIXROOT]), (["ctx_other"], None))   # not a dict: no Grep rule
+
+    def test_c_agent_instruction_files(self):
+        aid = "a0f1e2d3c4b5a6978"
+        hits = [("Read", {"file_path": NIX + "/agents/agent-%s.md" % aid}),
+                ("Read", {"file_path": WIN + "\\agents\\agent-%s.md" % aid}),
+                ("Read", {"file_path": "%USERPROFILE%\\.CLAUDE\\CTX-INDEX\\" + S1 + "\\AGENTS\\AGENT-X.MD"}),
+                ("Grep", {"pattern": "재시도", "path": NIX + "/agents"}),
+                ("Glob", {"pattern": "**/agents/*.md", "path": "~/.claude/ctx-index"}),       # not a turns wildcard
+                ("Bash", {"command": "ls ~/.claude/ctx-index/*/agents/ && cat ~/.claude/agents/reviewer.md"})]
+        for tool, inp in hits:
+            self.assertEqual(self.cats(tool, inp), (["agents"], None), (tool, inp))
+        both = {"paths": [NIX + "/turns/0002.md", NIX + "/agents/agent-%s.md" % aid]}
+        self.assertEqual(self.cats("mcp__fs__read_files", both), (["agents", "turns"], "path"))
+        near = [("Read", {"file_path": "/home/u/.claude/agents/reviewer.md"}, []),          # agent definitions
+                ("Read", {"file_path": "C:\\Users\\me\\.claude\\agents\\x.md"}, []),
+                ("Bash", {"command": "cat ~/.claude/ctx-index/%s/index.md ~/.claude/agents/x.md" % S1}, ["ctx_other"]),
+                ("Read", {"file_path": NIX + "/AGENTS.md"}, ["ctx_other"]),
+                ("Read", {"file_path": NIX + "/agents.md"}, ["ctx_other"]),
+                ("Read", {"file_path": NIX + "/agents-old/x.md"}, ["ctx_other"]),
+                ("Bash", {"command": "ls ~/.claude/projects/-w/%s/subagents/ ~/.claude/ctx-index" % S1}, ["ctx_other"]),
+                ("Read", {"file_path": "/work/agents/agent-a1.md"}, [])]
+        for tool, inp, want in near:
+            self.assertEqual(self.cats(tool, inp)[0], want, inp)
+
+    def test_c_writes_to_agent_files_are_flagged(self):
+        target = NIX + "/agents/agent-a1.md"
+        for tool, inp in (("Write", {"file_path": target, "content": "x"}),
+                          ("Edit", {"file_path": WIN + "\\agents\\agent-a1.md", "old_string": "a", "new_string": "b"}),
+                          ("MultiEdit", {"file_path": target, "edits": []}),
+                          ("NotebookEdit", {"notebook_path": NIX + "/agents/x.ipynb", "new_source": "x"})):
+            cats, label, _files, writes, _via = measure.classify_detail(tool, inp)
+            self.assertEqual((writes, label, cats["agents"]), (True, tool, True), tool)
+        cats, label, _files, writes, _via = measure.classify_detail("Write", {"file_path": "/w/notes.md", "content": "지시 파일: " + target})
+        self.assertEqual((writes, label, cats["agents"]), (False, "Write(text)", True))
+
+    def test_c_strict_since_and_until(self):
+        utc = datetime.timezone.utc
+        local = lambda *a: datetime.datetime(*a).astimezone()
+        good = {"2026-12-07": local(2026, 12, 7),
+                "2026-12-07T13:05": local(2026, 12, 7, 13, 5),
+                "2026-12-07 13:05": local(2026, 12, 7, 13, 5),
+                " 2026-12-07T13:05:09 ": local(2026, 12, 7, 13, 5, 9),
+                "2026-12-07T13:05:09.5": local(2026, 12, 7, 13, 5, 9, 500000),
+                "2026-12-07T13:05:09.123456Z": datetime.datetime(2026, 12, 7, 13, 5, 9, 123456, tzinfo=utc),
+                "2026-12-07t13:05z": datetime.datetime(2026, 12, 7, 13, 5, tzinfo=utc),
+                "2026-12-07T13:05+09:00": datetime.datetime(2026, 12, 7, 4, 5, tzinfo=utc),
+                "2026-12-07T13:05:09-0230": datetime.datetime(2026, 12, 7, 15, 35, 9, tzinfo=utc),
+                "2026-12-07T00:00+23:59": datetime.datetime(2026, 12, 6, 0, 1, tzinfo=utc)}
+        for text, want in good.items():
+            got = measure.parse_cli_time(text)
+            self.assertEqual(got, want, text)
+            self.assertIsNotNone(got.tzinfo, text)
+        bad = ["2026-12-07T13", "2026-12-07T13+09:00", "2026-12-07T13:05+09", "2026-12-07T13:05+09:75", "2026-12-07T13:05+24:00",
+               "2026-12-07x", "2026-12-07Z", "2026-12-07T13:05:09.1234567", "2026-12-07T24:00", "2026-12-07T13:05:60",
+               "2026-02-30", "26-12-07", "2026-12-7", "2026/12/07", "", "  ", "yesterday", None, 20261207,
+               "\uff12\uff10\uff12\uff16-12-07", "2026-12-07T13:05:09+09:00:00", "2026-12-07T13:05\n+09:00"]
+        for text in bad:
+            self.assertIsNone(measure.parse_cli_time(text), repr(text))
+        self.assertEqual(len(bad), 22)
+        self.assertEqual(measure.parse_time("2026-12-07T13:05Z"), measure.parse_time("2026-12-07"))   # records stay lenient
+
+    def test_c_transcript_roles(self):
+        R, W = "/h/.claude/projects", "C:\\Users\\me\\.claude\\projects"
+        A = R + "/-w/" + S1 + "/subagents/"
+        cases = [
+            (R + "/-w/" + S1 + ".jsonl", R, ("main", None, None)),
+            (A + "agent-a1.jsonl", R, ("sub", S1, "flat")),
+            (A + "workflows/wf_01/agent-a2.jsonl", R, ("sub", S1, "workflow")),
+            (A + "workflows/wf_01/journal.jsonl", R, ("other", S1, None)),
+            (A + "other/agent-a3.jsonl", R, ("sub", S1, "nested")),
+            (A + "workflows/wf_01/x/agent-a4.jsonl", R, ("sub", S1, "workflow")),
+            (W + "\\C--w\\" + S1 + "\\subagents\\agent-a1.jsonl", W, ("sub", S1, "flat")),
+            ("C:/Users/me\\.claude/projects\\C--w/" + S1 + "\\subagents/workflows\\wf_2/agent-b.jsonl", W, ("sub", S1, "workflow")),
+            (R + "/-w/" + S1 + "/SUBAGENTS/WORKFLOWS/WF/AGENT-A5.JSONL", R, ("sub", S1, "workflow")),
+            (R + "/subagents/" + S1 + ".jsonl", R, ("main", None, None)),                   # a project named subagents
+            (R + "/-w/subagents/subagents/agent-a6.jsonl", R, ("sub", "subagents", "flat")),  # ... a session too
+            ("/home/subagents/.claude/projects/-w/x/" + S1 + ".jsonl", "/home/subagents/.claude/projects", ("main", None, None)),
+            (A + "agent-a1.jsonl", R + "/-w/" + S1, ("sub", S1, "flat")),                   # the session folder as the root
+            (A + "agent-a1.jsonl", A, ("main", None, None)),                                 # its subagents folder: the known limit
+            ("projects/-w/" + S1 + "/subagents/agent-a1.jsonl", "projects", ("sub", S1, "flat")),   # a relative root
+            ("/p/-w/" + S1 + "/subagents/agent-a1.jsonl", "/", ("sub", S1, "flat")),                # the file system root
+            (R + "/" + S1 + ".jsonl", R, ("main", None, None)),                                     # right under the root
+            (A + "agent-a1.jsonl", None, ("sub", S1, "flat")),                               # named on the command line
+            (A + "workflows/wf_01/journal.jsonl", None, ("main", None, None)),
+            (A + "notes.txt", None, ("other", None, None)),
+            ("/x/notes.JSONL", None, ("main", None, None)),
+        ]
+        for path, root, want in cases:
+            self.assertEqual(measure.transcript_role(path, root), want, (path, root))
+        self.assertGreaterEqual(len(cases), 19)
+
+
+class AgentLayout(unittest.TestCase):
+    """Where 2.1.337 keeps agent transcripts, and the agents' own compactions (section [5])."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix="ctxidx-layout-")
+        proj = os.path.join(cls.root, "projects", "-w-proj")
+        sd = os.path.join(proj, S1)
+        wf = os.path.join(sd, "subagents", "workflows", "wf_01")
+        write_jsonl(os.path.join(proj, S1 + ".jsonl"), [
+            call("m1", "Read", {"file_path": NIX + "/turns/0001.md"}, S1, "2026-12-01T01:00:00.000Z"),
+            boundary(S1, "2026-12-01T02:00:00.000Z", "b-main")])
+        write_jsonl(os.path.join(sd, "subagents", "agent-a1.jsonl"), [
+            call("s1", "Read", {"file_path": NIX + "/agents/agent-a1.md"}, S1, "2026-12-02T01:00:00.000Z", isSidechain=True, agentId="a1"),
+            boundary(S1, "2026-12-02T02:00:00.000Z", "b-a1", isSidechain=True, agentId="a1")])
+        write_jsonl(os.path.join(wf, "agent-a2.jsonl"), [
+            call("s2", "Bash", {"command": "grep -c x ~/.claude/projects/-w-proj/%s/subagents/workflows/wf_01/agent-a2.jsonl" % S1},
+                 S1, "2026-12-03T01:00:00.000Z", isSidechain=True, agentId="a2"),
+            boundary(S1, "2026-12-03T02:00:00.000Z", "b-a2-1", isSidechain=True, agentId="a2"),
+            call("s3", "Glob", {"pattern": "**/*.md", "path": "~/.claude/ctx-index/" + S1}, S1, "2026-12-03T03:00:00.000Z",
+                 isSidechain=True, agentId="a2"),
+            boundary(S1, "2026-12-04T02:00:00.000Z", "b-a2-2", isSidechain=True, agentId="a2")])
+        write_jsonl(os.path.join(wf, "journal.jsonl"), [                    # the run's journal: never read
+            call("j1", "Read", {"file_path": NIX + "/turns/0009.md"}, S1, "2026-12-03T01:00:00.000Z"),
+            boundary(S1, "2026-12-03T02:00:00.000Z", "b-journal")])
+        for path, blob in ((os.path.join(wf, "agent-a2.meta.json"), b'{"agentType":"workflow-subagent"}'),
+                           (os.path.join(sd, "subagents", "agent-a1.meta.json"), b"{}"),
+                           (os.path.join(sd, "workflows", "wf_01.json"), b"{}"),
+                           (os.path.join(sd, "subagents", "before-cleanup", "agent-a0.jsonl.replaced"),
+                            json.dumps(boundary(S1, "2026-12-01T00:00:00Z", "b-old", isSidechain=True)).encode("ascii") + b"\n")):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(blob)
+        write_jsonl(os.path.join(proj, S2 + ".jsonl"), [                      # a fork of S1, then its own work
+            boundary(S2, "2026-12-01T02:00:00.000Z", "b-main"),             # S1's boundary, copied
+            call("m1", "Read", {"file_path": NIX + "/turns/0001.md"}, S2, "2026-12-01T01:00:00.000Z"),
+            boundary(S2, "2026-12-05T02:00:00.000Z", "b-side", isSidechain=True, agentId="a9"),
+            boundary(S2, "2026-12-05T03:00:00.000Z", "b-s2")])
+        os.utime(os.path.join(proj, S1 + ".jsonl"), (1000000000, 1000000000))
+        cls.projects = os.path.join(cls.root, "projects")
+        cls.nodir = os.path.join(cls.root, "no-ctx-index")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def scan(self, subagents=True, **kw):
+        return measure.scan_transcripts(measure.find_transcripts([self.projects], subagents=subagents), subagents=subagents, **kw)
+
+    def test_c_files_by_role(self):
+        files = measure.find_transcripts([self.projects])
+        got = [(os.path.basename(f), parent, role) for f, parent, role in files]
+        self.assertEqual(sorted(got[:2]), [(S1 + ".jsonl", None, "main"), (S2 + ".jsonl", None, "main")])
+        self.assertEqual(sorted(got[2:4]), [("agent-a1.jsonl", S1, "flat"), ("agent-a2.jsonl", S1, "workflow")])
+        self.assertEqual(got[4:], [("journal.jsonl", S1, "other")])
+        res = self.scan()
+        self.assertEqual((res["files"], res["files_workflow"], res["files_other"]), ({"main": 2, "sub": 2}, 1, 1))
+        self.assertEqual([os.path.basename(p) for p in res["other_examples"]], ["journal.jsonl"])
+
+    def test_c_agent_compactions_are_not_main_ones(self):
+        res = self.scan()
+        s1, s2 = res["sessions"][S1], res["sessions"][S2]
+        self.assertEqual((s1["compact_boundaries"], s1["agent_compact_boundaries"], sorted(s1["agents_compacted"])), (1, 3, ["a1", "a2"]))
+        self.assertEqual((s2["compact_boundaries"], s2["agent_compact_boundaries"], sorted(s2["agents_compacted"])), (1, 1, ["a9"]))
+        self.assertEqual(res["agent_compact_boundaries"], 4)
+        self.assertEqual((s1["calls"]["turns"], s1["calls"]["agents"], s1["calls"]["transcript"]),
+                         ({"main": 1, "sub": 1}, {"main": 0, "sub": 1}, {"main": 0, "sub": 1}))
+        self.assertEqual(res["turns_by_wildcard"], {"main": 0, "sub": 1})
+        self.assertEqual(sorted(s1["turn_files"]), ["0001"])                  # nothing from journal.jsonl
+        self.assertEqual(res["duplicates"], 1)
+
+    def test_c_time_window_session_and_no_subagents(self):
+        res = self.scan(since=measure.parse_cli_time("2026-12-03"))
+        s1 = res["sessions"][S1]
+        self.assertEqual((s1["compact_boundaries"], s1["agent_compact_boundaries"], sorted(s1["agents_compacted"])), (0, 2, ["a2"]))
+        res = self.scan(only_session=S2)
+        self.assertEqual((sorted(res["sessions"]), res["agent_compact_boundaries"]), ([S2], 1))
+        res = self.scan(subagents=False)
+        self.assertEqual((res["files"], res["files_other"], res["agent_compact_boundaries"]), ({"main": 2, "sub": 0}, 1, None))
+        self.assertEqual([(s["compact_boundaries"], s["agent_compact_boundaries"]) for _k, s in sorted(res["sessions"].items())],
+                         [(1, 0), (1, 0)])
+
+    def test_c_report_section_5(self):
+        before = snapshot(self.root)
+        cp = run_measure("--projects", self.projects, "--ctx-dir", self.nodir)
+        self.assertEqual((cp.returncode, cp.stderr), (0, b""))
+        lines = text_lines(cp)
+        self.assertIn("읽은 파일: 메인 트랜스크립트 2개, 서브에이전트 트랜스크립트 2개(Workflow 에이전트 1개 포함), "
+                      "그 밖의 JSONL 1개(읽지 않음) · 세션 2개", lines)
+        self.assertIn("에이전트 지시 파일 (ctx-index/…/agents/) 0 1 1", lines)
+        self.assertIn("턴 파일 중 경로에 turns가 없는 호출(**/*.md 같은 와일드카드, ctx-index 폴더를 대상으로 한 Grep): 1회 "
+                      "(메인 0 · 서브에이전트 1)", lines)
+        self.assertIn("[5] 에이전트 압축 (서브에이전트 · Workflow 에이전트, 부모 세션별)", lines)
+        self.assertIn("세션 압축(훅) 압축(CLI) 압축된 에이전트 지시 파일 주입 지시 파일 지시 파일 참조 트랜스크립트 참조", lines)
+        self.assertIn("%s - 3 2 - - 1 1" % S1, lines)
+        self.assertIn("%s - 1 1 - - 0 0" % S2, lines)
+        self.assertIn("%s - - 1 - 2 1 1 0" % S1, lines)                      # [3]: one main compaction, two turns lookups
+        self.assertIn("훅 기록 디렉터리가 없어 훅 쪽 열은 셀 수 없습니다(-).", lines)
+        self.assertIn("트랜스크립트가 아닌 JSONL 1개(Workflow 진행 기록 journal.jsonl 등)는 읽지 않았습니다.", lines)
+        rep = json.loads(run_measure("--projects", self.projects, "--ctx-dir", self.nodir, "--json").stdout.decode("utf-8"))
+        self.assertEqual((rep["transcripts"]["files_workflow"], rep["transcripts"]["files_other"],
+                          rep["transcripts"]["agent_compact_boundaries"], rep["agents"]["cli_boundaries"]), (1, 1, 4, 4))
+        self.assertEqual([(r["session"], r["cli_boundaries"], r["agents_compacted"], r["ref_agents"], r["ref_transcript"])
+                          for r in rep["agents"]["sessions"]], [(S1, 3, 2, 1, 1), (S2, 1, 1, 0, 0)])
+        cp = run_measure("--projects", self.projects, "--ctx-dir", self.nodir, "--no-subagents")
+        lines = text_lines(cp)
+        self.assertIn("해당하는 세션이 없습니다. (--no-subagents: 에이전트 기록은 읽지 않았습니다)", lines)
+        self.assertIn("읽은 파일: 메인 트랜스크립트 2개, 서브에이전트 트랜스크립트 0개 (제외함), 그 밖의 JSONL 1개(읽지 않음) · 세션 2개", lines)
+        self.assertEqual(snapshot(self.root), before)                        # read-only
+
+
+class Exclusion(unittest.TestCase):
+    """--exclude: experiment directories left out, and their sessions in the hook records too."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp(prefix="ctxidx-exclude-")
+        cls.projects = os.path.join(cls.root, "lab-home", "projects")        # an ancestor's name never counts
+        for folder, sid in (("-w-proj", S1), ("LAB-Run1", S3), ("lab-x", S4), ("-w-proj", S4)):
+            write_jsonl(os.path.join(cls.projects, folder, sid + ".jsonl"),
+                        [call("t-%s-%s" % (folder, sid[:4]), "Read", {"file_path": NIXROOT + "/%s/turns/0001.md" % sid},
+                              sid, "2026-12-01T01:00:00.000Z")])
+        write_jsonl(os.path.join(cls.projects, "lab-x", S4, "subagents", "agent-a1.jsonl"),
+                    [call("t-sub", "Read", {"file_path": NIXROOT + "/%s/turns/0002.md" % S4}, S4, "2026-12-01T01:00:00.000Z",
+                          isSidechain=True)])
+        cls.ctx = os.path.join(cls.root, "ctx-index")
+        for sid in (S1, S3, S4):
+            os.makedirs(os.path.join(cls.ctx, sid))
+            with open(os.path.join(cls.ctx, sid, "events.jsonl"), "wb") as f:
+                f.write(json.dumps({"ts": "2026-12-01T01:00:00+00:00", "v": "1.1.0", "ev": "UserPromptSubmit",
+                                    "act": "new_turn", "ms": 1.0}).encode("ascii") + b"\n")
+        with open(os.path.join(cls.ctx, "errors.jsonl"), "wb") as f:
+            for sid in (S3, S4, None, ["not", "hashable"]):
+                rec = {"ts": "2026-12-01T01:00:00+00:00", "v": "1.1.0", "where": "main", "error": "x"}
+                if sid:
+                    rec["session"] = sid
+                f.write(json.dumps(rec).encode("ascii") + b"\n")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def report(self, *args):
+        cp = run_measure("--ctx-dir", self.ctx, "--json", *args)
+        self.assertEqual((cp.returncode, cp.stderr), (0, b""), args)
+        return json.loads(cp.stdout.decode("utf-8"))
+
+    def test_c_directories_are_pruned_case_insensitively(self):
+        rep = self.report("--projects", self.projects)
+        self.assertEqual((rep["transcripts"]["files"], rep["hook"]["sessions"], rep["hook"]["errors"]), ({"main": 4, "sub": 1}, 3, 4))
+        rep = self.report("--projects", self.projects, "--exclude", "lab-*")
+        self.assertEqual(rep["meta"]["exclude"], {"patterns": ["lab-*"], "dirs": 2, "main_files": 2, "sessions": 1})
+        self.assertEqual((rep["transcripts"]["files"], rep["references"]["turns"]), ({"main": 2, "sub": 0}, {"main": 2, "sub": 0}))
+        self.assertEqual(sorted(r["session"] for r in rep["sessions"] if r["in_ctx_index"]), [S1, S4])   # S4 was read elsewhere too
+        self.assertEqual(rep["hook"]["errors"], 3)                            # the root errors.jsonl line of S3 is left out
+        files, skipped = measure.find_transcripts([self.projects], exclude=["LAB-RUN*", "nomatch"], skipped={}), {}
+        self.assertEqual(len([f for f in files if f[2] == "main"]), 3)
+        measure.find_transcripts([self.projects], exclude=["LAB-RUN*", "nomatch"], skipped=skipped)
+        self.assertEqual(skipped, {"dirs": 1, "main_files": 1, "sessions": {S3}})
+
+    def test_c_the_root_itself_and_files_named_on_the_command_line(self):
+        run1 = os.path.join(self.projects, "LAB-Run1")
+        rep = self.report(run1, "--exclude", "lab-*")
+        self.assertEqual((rep["transcripts"]["files"]["main"], rep["meta"]["exclude"]["dirs"], rep["hook"]["sessions"]), (0, 1, 2))
+        rep = self.report(os.path.join(run1, S3 + ".jsonl"), "--exclude", "lab-*")
+        self.assertEqual((rep["transcripts"]["files"]["main"], rep["meta"]["exclude"]["dirs"], rep["hook"]["sessions"]), (1, 0, 3))
+
+    def test_c_report_lines_and_bad_patterns(self):
+        cp = run_measure("--projects", self.projects, "--ctx-dir", self.ctx, "--exclude", "lab-*")
+        self.assertIn("제외: 이름이 lab-*인 디렉터리 2개 · 그 안의 메인 트랜스크립트 2개 · 훅 기록에서 뺀 세션 1개", text_lines(cp))
+        cp = run_measure("--projects", self.projects, "--ctx-dir", self.ctx, "--exclude", "nomatch-*", "--exclude", "x?")
+        self.assertIn("--exclude: 이름이 nomatch-*, x?인 디렉터리가 없습니다.", text_lines(cp))
+        for bad in ("", "lab/x", "lab\\x"):
+            cp = run_measure("--projects", self.projects, "--ctx-dir", self.ctx, "--exclude", bad)
+            self.assertEqual((cp.returncode, cp.stdout), (2, b""), bad)
+            self.assertIn(b"--exclude", cp.stderr)
+
+
+class AgentRecords(unittest.TestCase):
+    """The hook's side of [5] and the slow calls of [4]: a real 1.1.0 hook, plus synthetic 1.0.0
+    lines and values the hook never writes (Infinity, NaN, strings, negative numbers)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sb = S.Sandbox().enter()
+        sb = cls.sb
+        main_tp = os.path.join(sb.root, "proj", S1 + ".jsonl")
+        os.makedirs(os.path.dirname(main_tp))
+        S.write_transcript(main_tp, [S.tx_user("메인 질문", "p1")])
+        S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("에이전트 지시"))
+        sb.feed(ups("메인 질문", "p1", S1))
+        for payload in (S.agent_compact(main_tp, sid=S1), S.agent_compact(main_tp, sid=S1),
+                        S.agent_compact(main_tp, aid="a9999999999999999", sid=S1),     # no transcript
+                        S.agent_compact(main_tp, aid="a/b", sid=S1),                    # not an id
+                        session_start("resume", sid=S1, agent_id=S.AID)):            # not a compaction
+            sb.feed(payload)
+        agents = os.path.join(sb.sdir(S1), "agents")
+        for junk in ("notes.md", "agent-.md", "agent-x.md.tmp123"):
+            with open(os.path.join(agents, junk), "wb") as f:
+                f.write(b"x")
+        lines = [{"ts": "2026-12-07T07:40:00+09:00", "v": "1.0.0", "ev": "SessionStart", "act": "skip_agent", "ms": 0.4, "agent": True},
+                 {"ts": "2026-12-07T07:41:00+09:00", "v": "1.0.0", "ev": "SessionStart", "act": "skip_agent", "ms": 0.5, "agent": True},
+                 {"ts": "2026-12-07T07:45:00+09:00", "v": "1.1.0", "ev": "UserPromptSubmit", "act": "append_request", "ms": 264.0,
+                  "ph": {"t0": "2026-12-07T07:44:59.736+09:00", "lock": 240.0, "lk": 12, "save": 12.0, "mb": 46182, "tb": 3277,
+                         "cpu": 6.0}},
+                 {"ts": "2026-12-07T07:46:00+09:00", "v": "1.0.0", "ev": "UserPromptSubmit", "act": "append_request", "ms": 141.0},
+                 {"ts": "2026-12-07T07:47:00+09:00", "v": "1.1.0", "ev": "Stop", "act": "answer", "ms": 100.0, "ph": {"lock": 90.0}},
+                 {"ts": "2026-12-07T07:48:00+09:00", "v": "1.1.0", "ev": "Stop", "act": "answer", "ms": 99.9}]
+        raw = [json.dumps(e).encode("ascii") for e in lines]
+        raw += [b'{"ts":"2026-12-07T07:49:00+09:00","v":"1.1.0","ev":"Stop","act":"answer","ms":150.5,"ph":{"lock":"x","rr":true,'
+                b'"load":Infinity,"save":NaN,"t0":"' + b"x" * 50 + b'","zz":5,"write":120.0,"rp":-1}}',
+                b'{"ts":"2026-12-07T07:50:00+09:00","ev":"Stop","act":"answer","ms":Infinity}',
+                b'{"ts":"2026-12-07T07:51:00+09:00","ev":"Stop","act":"answer","ms":NaN}',
+                b'{"ts":"2026-12-07T07:52:00+09:00","ev":"Stop","act":"answer","ms":true}']
+        with open(os.path.join(sb.sdir(S1), "events.jsonl"), "ab") as f:
+            f.write(b"\n".join(raw) + b"\n")
+        cls.ctx = measure.scan_ctx_dir(sb.base)
+        meta = {"projects": [], "since": None, "until": None, "subagents": True, "session": None, "generated": "-", "exclude": None}
+        cls.rep = measure.build_report(measure.scan_transcripts([]), cls.ctx, meta)
+        cls.lines = [" ".join(line.split()) for line in measure.render_text(cls.rep).split("\n")]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.sb.leave()
+        cls.sb.destroy()
+
+    def test_c_agent_compactions_by_outcome(self):
+        a = self.ctx["sessions"][S1]["agent"]
+        self.assertEqual(a["acts"], {"agent_inject": 2, "agent_no_transcript": 1, "agent_bad_id": 1, "skip_agent": 2})
+        self.assertEqual((a["compactions"], a["files"], a["afile"], a["why"], a["layout"]),
+                         (6, 1, {"new": 1, "existing": 1}, {"not_found": 1}, {"flat": 1}))
+        ag = self.rep["agents"]
+        self.assertEqual((ag["hook_compactions"], ag["injections"], ag["skipped_v100"], ag["files"], ag["cli_boundaries"]), (6, 2, 2, 1, 0))
+        self.assertIn("%s 6 0 0 2 1 0 0" % S1, self.lines)
+        self.assertIn("훅의 처리: agent_inject 2, skip_agent 2, agent_bad_id 1, agent_no_transcript 1", self.lines)
+        self.assertIn("주입하지 못한 이유: not_found 1", self.lines)
+        self.assertIn("훅 1.0.0이 기록만 하고 건너뛴 에이전트 압축(skip_agent): 2회 — 1.1.0부터 지시 파일을 주입합니다.", self.lines)
+        self.assertTrue(any(line.startswith("지시 파일: existing 1, new 1 (") for line in self.lines))
+
+    def test_c_slow_calls(self):
+        ms = self.ctx["ms"]
+        self.assertTrue(all(v - v == 0 for v in ms))                           # no Infinity, no NaN, no booleans
+        self.assertEqual(len(ms), len(self.sb.events(S1)) - 3)
+        sl = self.rep["hook"]["slow"]
+        self.assertEqual((sl["threshold"], sl["n"], sl["with_ph"]), (100.0, 3, 2))
+        self.assertEqual(sl["causes"], {"lk": 1, "lkd": 0, "rr": 0, "rp": 0, "rpf": 0})
+        a, b, c = sl["top"]
+        self.assertEqual((a["ms"], a["ts"], a["phases"], a["counts"], a["other"], a["mb"], a["tb"], a["cpu"], a["cause"]),
+                         (264.0, "2026-12-07T07:44:59.736+09:00", {"lock": 240.0, "save": 12.0}, {"lk": 12}, 12.0, 46182, 3277, 6.0, "lk"))
+        self.assertEqual((b["ms"], b["ts"], b["phases"], b["counts"], b["other"], b["cause"]),
+                         (150.5, "2026-12-07T07:49:00+09:00", {"write": 120.0}, {}, 30.5, "write"))
+        self.assertEqual((c["ms"], c["has_ph"], c["v"], c["cause"]), (141.0, False, "1.0.0", None))
+        self.assertEqual(self.rep["hook"]["ms_by_act"]["append_request"], {"n": 2, "median": 141.0, "max": 264.0})
+        self.assertIn("100ms를 넘은 훅 호출 3회 · 구간 기록이 있는 호출 2회(그중 잠금 대기 1회 · 잠금 생성 거부 0회 · "
+                      "meta 읽기 재시도 0회 · meta 교체 재시도 0회 · 직접 쓰기 0회)", self.lines)
+        self.assertIn("264.0ms · 2026-12-07T07:44:59.736+09:00 · aaaaaaaa · UserPromptSubmit/append_request · 잠금 240.0 · "
+                      "저장 12.0 · 기타 12.0 · 잠금 대기 12회 · meta.json 45.1KB · 턴 파일 3.2KB · cpu 6.0ms · 원인: 잠금 대기", self.lines)
+        self.assertIn("150.5ms · 2026-12-07T07:49:00+09:00 · aaaaaaaa · Stop/answer · 쓰기 120.0 · 기타 30.5 · 원인: 쓰기 구간", self.lines)
+        self.assertIn("141.0ms · 2026-12-07T07:46:00+09:00 · aaaaaaaa · UserPromptSubmit/append_request · 구간 기록 없음(훅 1.0.0)",
+                      self.lines)
+        self.assertTrue(any(line.startswith("처리 내용별(호출이 많은 4개): ") for line in self.lines))
+
+    def test_c_clean_ph_and_slow_cause(self):
+        self.assertEqual(measure.clean_ph({"lock": 1, "lk": True, "t0": "", "x": 1, "save": float("inf"), "rr": 0}), {"lock": 1, "rr": 0})
+        self.assertEqual(measure.clean_ph(["lock", 1]), {})
+        self.assertEqual(measure.slow_cause({"lk": 1, "rr": 2}, {}, None), "rr")      # 20 ms against 60 ms
+        self.assertEqual(measure.slow_cause({"lk": 3, "rr": 2}, {}, None), "lk")      # 60 ms each: the first wins
+        self.assertEqual(measure.slow_cause({"rp": 10, "rpf": 1}, {"save": 1100.0}, None), "rp")
+        self.assertEqual(measure.slow_cause({}, {"load": 50.0}, 80.0), "other")
+        self.assertIsNone(measure.slow_cause({}, {}, None))
 
 
 if __name__ == "__main__":
