@@ -5,14 +5,19 @@ no duplicate registration on a second run - and the registered command really st
 Every test works on a settings file inside a temporary directory; the real
 ~/.claude/settings.json is never opened (support.py also points HOME at a throwaway directory).
 """
+import ast
 import copy
+import importlib.util
 import json
+import marshal
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # make `support` importable however the tests are started
 import support as S  # noqa: E402
@@ -253,8 +258,11 @@ class Install(InstallCase):
         for event in EVENTS:
             self.assertIn("  " + event, cp.text)
         self.assertIn("저장소의 훅과 같음", cp.text)
+        self.assertIn("바이트코드 캐시: ctx_index.%s.pyc (훅 파일과 맞음)" % sys.implementation.cache_tag, cp.text)
         os.remove(os.path.join(self.cfg, "hooks", "ctx_index.py"))
-        self.assertIn("등록된 훅 파일이 없습니다", self.cli("--status").text)
+        cp = self.cli("--status")
+        self.assertIn("등록된 훅 파일이 없습니다", cp.text)
+        self.assertNotIn("바이트코드 캐시", cp.text)
         s = self.load()
         del s["hooks"]["Stop"]
         s["disableAllHooks"] = True
@@ -296,6 +304,8 @@ class Install(InstallCase):
         cp = self.cli(settings=settings)
         self.assertEqual(cp.returncode, 0, cp.text)
         self.assertIn("실행 점검: 통과", cp.text)
+        self.assertIn("바이트코드 캐시: ctx_index.%s.pyc (훅 파일과 맞음)" % sys.implementation.cache_tag, cp.text)
+        self.assertTrue(os.path.isfile(importlib.util.cache_from_source(os.path.join(cfg, "hooks", "ctx_index.py"))))
         (h,) = [h for e, _m, h in ours(self.load(settings)) if e == "Stop"]
         self.assertEqual(h["args"][-1], os.path.join(cfg, "hooks", "ctx_index.py"))
         self.assertIn("사용자 홍 길동".encode("utf-8"), self.read(settings))
@@ -368,12 +378,15 @@ class RegisteredCommand(InstallCase):
         self.assertIn("0001.md 0.1KB | 등록된 명령으로 실행 🙂 → 등록된 명령의 답변입니다.", text)
         with open(os.path.join(base, S.SID, "turns", "0001.md"), "rb") as f:
             self.assertIn("등록된 명령으로 실행 🙂".encode("utf-8"), f.read())
-        # the hook file disappears: the prompt must not be blocked (exit status 2 would block it)
+        self.assertTrue(os.path.isfile(importlib.util.cache_from_source(os.path.join(self.cfg, "hooks", "ctx_index.py"))))
+        # the hook file disappears: the prompt must not be blocked (exit status 2 would block it), and the bytecode
+        # cache that is still there must not run in its place
         cp = self.run_registered(form, S.ups("훅 파일이 없을 때", "p2"), base, break_hook=True)
         self.assertNotEqual(cp.returncode, 2, cp.stderr)
         self.assertNotEqual(cp.returncode, 0)
         self.assertEqual(cp.stdout.strip(), b"")
         self.assertIn(b"ctx_index.py", cp.stderr)
+        self.assertFalse(os.path.exists(os.path.join(base, S.SID, "turns", "0002.md")))
 
     def test_i_exec_form_runs_the_hook(self):
         self.check_form("exec")
@@ -400,9 +413,202 @@ class RegisteredCommand(InstallCase):
         """Why the launcher exists: "python <missing file>" exits 2, which Claude Code reads as a block."""
         cp = subprocess.run([sys.executable, os.path.join(self.root, "missing", "ctx_index.py")], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(cp.returncode, 2)
-        cp = subprocess.run([sys.executable, "-I", "-c", inst.LAUNCHER, os.path.join(self.root, "missing", "ctx_index.py")],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertEqual(cp.returncode, 1)
+        for launcher in (inst.LAUNCHER,) + inst.LEGACY_LAUNCHERS:
+            cp = subprocess.run([sys.executable, "-I", "-c", launcher, os.path.join(self.root, "missing", "ctx_index.py")],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(cp.returncode, 1)
+            self.assertIn(b"ctx_index.py", cp.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "missing")))
+
+
+class BytecodeCache(InstallCase):
+    """The registered launcher lets CPython keep the compiled hook in __pycache__ next to the installed copy."""
+
+    def setUp(self):
+        super().setUp()
+        self.target = os.path.join(self.cfg, "hooks", "ctx_index.py")
+        self.pyc = importlib.util.cache_from_source(self.target)            # the cache of the interpreter running the tests
+        self.base = os.path.join(self.root, "ctx")
+
+    def install(self, *args):
+        cp = self.cli(*args)
+        self.assertEqual(cp.returncode, 0, cp.text)
+        return cp
+
+    def registered(self):
+        (h,) = [h for e, _m, h in ours(self.load()) if e == "UserPromptSubmit"]
+        return inst.command_line(h, "exec")
+
+    def start(self, argv, payload, cwd=None):
+        return subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False).encode("utf-8"), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=dict(os.environ, CTX_INDEX_DIR=self.base), cwd=cwd or self.root, timeout=120)
+
+    def header(self, source):
+        """What CPython writes before the code: magic, flags 0 (timestamp-based), source mtime and size."""
+        st = os.stat(source)
+        return (importlib.util.MAGIC_NUMBER + b"\0\0\0\0" + (int(st.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little")
+                + (st.st_size & 0xFFFFFFFF).to_bytes(4, "little"))
+
+    def plant(self, data):
+        with open(self.pyc, "wb") as f:
+            f.write(data)
+
+    def assert_hook_ran(self, cp, sid):
+        self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"", b""))
+        self.assertTrue(os.path.isfile(os.path.join(self.base, sid, "turns", "0001.md")), sid)
+
+    def test_i_the_self_test_leaves_a_cache_that_the_registered_command_uses(self):
+        cp = self.install()
+        self.assertIn("바이트코드 캐시: %s (훅 파일과 맞음)" % os.path.basename(self.pyc), cp.text)
+        with open(self.pyc, "rb") as f:
+            self.assertEqual(f.read(16), self.header(self.target))
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "ok")
+        marker = marshal.dumps(compile("import sys\nsys.stdout.write('from-cache')\n", self.target, "exec"))
+        self.plant(self.header(self.target) + marker)
+        cp = self.start(self.registered(), S.ups("캐시", sid="cache-used"))
+        self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"from-cache", b""))   # the cache ran, not the source
+        self.assertFalse(os.path.exists(os.path.join(self.base, "cache-used")))
+        stale = self.header(self.target)[:12] + ((os.path.getsize(self.target) + 1) & 0xFFFFFFFF).to_bytes(4, "little")
+        self.plant(stale + marker)                                                  # a cache of a file of another size
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "stale")
+        self.assert_hook_ran(self.start(self.registered(), S.ups("캐시", sid="cache-stale")), "cache-stale")
+        with open(self.pyc, "rb") as f:
+            self.assertEqual(f.read(16), self.header(self.target))                 # written again for this file
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "ok")
+        self.assert_hook_ran(self.start(self.registered(), S.ups("캐시", sid="cache-again")), "cache-again")
+
+    def test_i_an_unusable_cache_never_stops_the_hook(self):
+        self.install()
+        head = self.header(self.target)
+        magic = bytes([(importlib.util.MAGIC_NUMBER[0] + 1) % 256]) + importlib.util.MAGIC_NUMBER[1:]
+        cases = [("damaged-body", head + b"\xff\xfe not marshal data", "damaged"),          # the launcher compiles instead
+                 ("not-code", head + marshal.dumps(42), "damaged"),
+                 ("short-header", head[:9], "ok"),                                        # CPython rebuilds these
+                 ("other-magic", magic + head[4:] + marshal.dumps(compile("pass", "x", "exec")), "ok"),
+                 ("empty", b"", "ok")]
+        for name, data, after in cases:
+            with self.subTest(name):
+                self.plant(data)
+                self.assert_hook_ran(self.start(self.registered(), S.ups("캐시 " + name, sid="cache-" + name)), "cache-" + name)
+                self.assertEqual(inst.cache_state(self.pyc, self.target), after)
+        self.plant(head + b"\xff")
+        self.assertIn("(손상됨", self.cli("--status").text)
+        shutil.rmtree(os.path.dirname(self.pyc))
+        with open(os.path.dirname(self.pyc), "wb"):                                 # a file where __pycache__ belongs
+            pass
+        self.assert_hook_ran(self.start(self.registered(), S.ups("캐시 자리에 파일", sid="cache-blocked")), "cache-blocked")
+        self.assertTrue(os.path.isfile(os.path.dirname(self.pyc)))
+        self.assertIn("바이트코드 캐시: 없음 (", self.cli("--status").text)
+        cp = self.install()                                                         # still installs; says why there is no cache
+        self.assertIn("바이트코드 캐시: 없음 — 실행 점검 뒤에도", cp.text)
+
+    def test_i_the_hook_sees_the_same_globals_whichever_way_it_is_loaded(self):
+        probe = os.path.join(self.root, "probe", "ctx_index.py")
+        os.makedirs(os.path.dirname(probe))
+        with open(probe, "wb") as f:
+            f.write(b"import json, sys\n"
+                    b"sys.stdout.write(json.dumps([__name__, __file__, sorted(globals()), sys._getframe().f_code.co_filename]))\n")
+        pyc = importlib.util.cache_from_source(probe)
+
+        def globals_seen(launcher):
+            cp = subprocess.run([sys.executable, "-I", "-c", launcher, probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                cwd=self.root, timeout=60)
+            self.assertEqual((cp.returncode, cp.stderr), (0, b""))
+            return json.loads(cp.stdout.decode("utf-8"))
+
+        expected = ["__main__", probe, ["__builtins__", "__file__", "__name__", "json", "sys"], probe]
+        self.assertEqual(globals_seen(inst.LEGACY_LAUNCHERS[0]), expected)          # the previous launcher ...
+        self.assertFalse(os.path.exists(os.path.dirname(pyc)))                      # ... which never writes a cache
+        self.assertEqual(globals_seen(inst.LAUNCHER), expected)                     # compiles and writes the cache
+        self.assertTrue(os.path.isfile(pyc))
+        self.assertEqual(globals_seen(inst.LAUNCHER), expected)                     # from the cache
+        with open(pyc, "r+b") as f:
+            f.seek(16)
+            f.write(b"\xff" * 8)                                                    # header kept, code damaged
+        self.assertEqual(globals_seen(inst.LAUNCHER), expected)                     # compiles the source instead
+        shutil.rmtree(os.path.dirname(pyc))
+        with open(os.path.dirname(pyc), "wb"):
+            pass
+        self.assertEqual(globals_seen(inst.LAUNCHER), expected)                     # with no place for a cache at all
+
+    def test_i_refreshing_the_copy_clears_that_files_caches_only(self):
+        src = os.path.join(self.root, "src", "ctx_index.py")
+        os.makedirs(os.path.dirname(src))
+        shutil.copyfile(S.HOOK, src)
+        self.install("--hook", src)
+        cache_dir = os.path.dirname(self.pyc)
+        tag = sys.implementation.cache_tag
+        keep = ["other.%s.pyc" % tag, "ctx_index_notes.txt", "ctx_index.py.bak"]
+        for name in ["ctx_index.cpython-30.pyc", "ctx_index.%s.opt-1.pyc" % tag, "ctx_index.%s.pyc.140245" % tag] + keep:
+            with open(os.path.join(cache_dir, name), "wb") as f:
+                f.write(b"planted")
+        with open(src, "ab") as f:
+            f.write(b"\n# a newer hook\n")
+        cp = self.install("--hook", src)
+        self.assertIn("복사합니다 (기존 복사본을 갱신)", cp.text)
+        self.assertEqual(sorted(os.listdir(cache_dir)), sorted([os.path.basename(self.pyc)] + keep))
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "ok")            # written again by the self-test
+        self.assertEqual(self.read(self.target), self.read(src))
+        before = self.listing()
+        self.install("--hook", src)                                                 # nothing to refresh: nothing removed
+        self.assertEqual(self.listing(), before)
+
+    def test_i_simultaneous_first_runs_leave_one_good_cache(self):
+        self.install()
+        shutil.rmtree(os.path.dirname(self.pyc))
+        argv, env = self.registered(), dict(os.environ, CTX_INDEX_DIR=self.base)
+        procs = [subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=self.root)
+                 for _ in range(8)]                                                 # all compile and write before reading stdin
+        for i, p in enumerate(procs):
+            out, err = p.communicate(json.dumps(S.ups("동시에 %d" % i, sid="race-%d" % i), ensure_ascii=False).encode("utf-8"), timeout=120)
+            self.assertEqual((p.returncode, out, err), (0, b"", b""))
+            self.assertTrue(os.path.isfile(os.path.join(self.base, "race-%d" % i, "turns", "0001.md")))
+        self.assertEqual(os.listdir(os.path.dirname(self.pyc)), [os.path.basename(self.pyc)])   # no leftovers of the writes
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "ok")
+
+    def test_i_registrations_with_the_previous_launcher_are_shown_and_replaced(self):
+        self.install()
+        s = self.load()
+        for _e, _m, h in ours(s):
+            h["args"][2] = inst.LEGACY_LAUNCHERS[0]
+        self.write(s)
+        cp = self.cli("--status")
+        self.assertEqual(cp.returncode, 0, cp.text)
+        self.assertEqual(cp.text.count("<launcher(이전 형식)>"), 3)
+        self.assertIn("이전 형식의 실행기로 등록되어 있어", cp.text)
+        self.assertNotIn("바이트코드 캐시:", cp.text)
+        cp = self.install()
+        self.assertEqual(cp.text.count("기존 ctx-index 등록을 갱신"), 3)
+        self.assertTrue(all(h["args"][2] == inst.LAUNCHER for _e, _m, h in ours(self.load())))
+        cp = self.cli("--status")
+        self.assertNotIn("이전 형식", cp.text)
+        self.assertIn("바이트코드 캐시: %s (훅 파일과 맞음)" % os.path.basename(self.pyc), cp.text)
+
+    def test_i_cache_state_reads_the_header_the_way_cpython_does(self):
+        hook = os.path.join(self.root, "h", "ctx_index.py")
+        os.makedirs(os.path.dirname(hook))
+        with open(hook, "wb") as f:
+            f.write(b"x = 1\n")
+        code = marshal.dumps(compile("x = 1\n", hook, "exec"))
+        head = self.header(hook)
+        pyc = importlib.util.cache_from_source(hook)
+        other = os.path.join(os.path.dirname(pyc), "ctx_index.cpython-30.pyc")        # another interpreter: header only
+        os.makedirs(os.path.dirname(pyc))
+        cases = [(pyc, head + code, "ok"), (pyc, head[:8] + b"\0\0\0\0" + head[12:] + code, "stale"),
+                 (pyc, head[:15], "stale"), (pyc, b"\0\0\r\n" + head[4:] + code, "stale"),
+                 (pyc, head[:4] + b"\x03\0\0\0" + b"\0" * 8 + code, "unknown"),     # hash-based
+                 (pyc, head + b"\xff", "damaged"), (pyc, head + marshal.dumps("text"), "damaged"),
+                 (other, b"\0\0\r\n" + head[4:] + b"\xff", "ok"), (other, head[:8] + b"\0\0\0\0" + head[12:], "stale")]
+        for path, data, state in cases:
+            with self.subTest(os.path.basename(path), state=state, data=data[:20]):
+                with open(path, "wb") as f:
+                    f.write(data)
+                self.assertEqual(inst.cache_state(path, hook), state)
+        self.assertEqual(inst.cache_state(os.path.join(self.root, "nope.pyc"), hook), "unknown")
+        self.assertEqual(inst.cache_files(hook), sorted([pyc, other]))
+        self.assertEqual(inst.cache_files(os.path.join(self.root, "nowhere", "ctx_index.py")), [])
+        self.assertEqual(inst.clear_cache(hook), 2)
+        self.assertEqual(inst.cache_files(hook), [])
 
 
 class Entries(unittest.TestCase):
@@ -418,10 +624,14 @@ class Entries(unittest.TestCase):
         self.assertEqual(p["shell"], "powershell")
         self.assertTrue(p["command"].startswith("& 'C:\\Program Files\\Python312\\python.exe' -I -c '"))
         self.assertTrue(p["command"].endswith(" 'C:\\Users\\O''Brien\\.claude\\hooks\\ctx_index.py'"))
-        self.assertIn("open(p,''rb'')", p["command"])
+        self.assertIn("n,r,x=''__main__'',''rb'',''exec''", p["command"])         # quotes doubled inside '...'
+        self.assertIn('n,r,x="__main__","rb","exec"', b["command"])               # quotes swapped inside '...'
         for entry in (e, b, p):
             self.assertTrue(inst.is_ours(entry))
             self.assertEqual(len(inst.hook_paths(entry)), 1)
+            self.assertEqual(inst.launcher_of(entry), "current")
+            self.assertIn("<launcher>", inst.describe(entry))
+            self.assertNotIn("import sys", inst.describe(entry))
         self.assertEqual(inst.hook_paths(e), [hook])
         self.assertEqual(inst.hook_paths(b), [hook])
         self.assertEqual(inst.hook_paths(p), ["C:\\Users\\O'Brien\\.claude\\hooks\\ctx_index.py"])
@@ -433,7 +643,30 @@ class Entries(unittest.TestCase):
         for ch in ('"', "\\", "%", "^", "&", "|", "<", ">", "!", "`", "$", "\n", "\t"):
             self.assertNotIn(ch, inst.LAUNCHER, repr(ch))
         self.assertNotIn("${", inst.LAUNCHER)                                   # the CLI substitutes ${...} in args
-        compile(inst.LAUNCHER, "<launcher>", "exec")
+        for spelling in inst.launcher_spellings(inst.LAUNCHER)[:2]:             # as an argument, and in the bash form
+            compile(spelling, "<launcher>", "exec")
+        # the two-line try statement built with chr(10) has no quotes of its own, so neither form's quoting reaches it
+        lines = ast.literal_eval(re.search(r"join\((\('try:.*?'\))\)", inst.LAUNCHER).group(1))
+        self.assertEqual(len(lines), 2)
+        self.assertFalse(any(q in line for q in "'\"" for line in lines))
+        compile("\n".join(lines), "<launcher, inner>", "exec")
+
+    def test_i_launchers_are_told_apart_in_every_form(self):
+        py, hook = "C:\\Python 3.12\\python.exe", "C:\\Users\\O'Brien\\.claude\\hooks\\ctx_index.py"
+        for form in ("exec", "bash", "powershell"):
+            with self.subTest(form):
+                new = inst.hook_entry(py, hook, form, 15)
+                with mock.patch.object(inst, "LAUNCHER", inst.LEGACY_LAUNCHERS[0]):
+                    old = inst.hook_entry(py, hook, form, 15)
+                self.assertNotEqual(new, old)
+                self.assertEqual((inst.launcher_of(new), inst.launcher_of(old)), ("current", "legacy"))
+                self.assertIn("<launcher>", inst.describe(new))
+                self.assertIn("<launcher(이전 형식)>", inst.describe(old))
+                self.assertFalse(any("import sys" in inst.describe(h) for h in (new, old)))
+                self.assertEqual(inst.hook_paths(new), inst.hook_paths(old))
+        for other in ({"command": "python3 /x/ctx_index.py"}, {"command": "python3", "args": ["/x/ctx_index.py"]},
+                      {"command": "python3", "args": ["-I", "-c", inst.LAUNCHER + ";pass", "/x/ctx_index.py"]}):
+            self.assertIsNone(inst.launcher_of(other))
 
     def test_i_bash_paths(self):
         self.assertEqual(inst.to_bash_path("C:\\Users\\me\\x.py", sep="\\"), "C:/Users/me/x.py")

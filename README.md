@@ -113,11 +113,13 @@ python3 tools/install_hook.py
 
 - `hooks/ctx_index.py`를 `~/.claude/hooks/ctx_index.py`로 **복사**하고 그 복사본을 등록합니다. 저장소에서 브랜치를 바꾸거나 저장소를 옮겨도 실행 중인 세션의 훅이 바뀌거나 깨지지 않습니다. 훅을 고친 뒤에는 설치를 다시 실행하면 복사본이 갱신됩니다(`--in-place`를 주면 복사하지 않고 저장소의 파일을 그대로 등록합니다).
 - `~/.claude/settings.json`의 `UserPromptSubmit`, `Stop`, `SessionStart`(matcher `compact`)에 훅을 **병합**합니다. 기존 훅과 다른 설정은 그대로 두고, 바꾸기 전에 `settings.json.bak-<시각>` 백업을 만듭니다. 다시 실행해도 중복 등록되지 않습니다.
-- 이미 설치해 쓰고 있다면 저장소를 새 버전으로 받은 뒤 설치를 **다시 실행해야** 새 훅이 적용됩니다(`--status`에 훅 버전이 나옵니다).
+- 이미 설치해 쓰고 있다면 저장소를 새 버전으로 받은 뒤 설치를 **다시 실행해야** 새 훅이 적용됩니다(`--status`에 훅 버전이 나오고, 바이트코드 캐시를 쓰지 않는 이전 형식의 등록이면 그 사실도 알려 줍니다).
 - 인터프리터는 **설치를 실행한 Python의 절대 경로**로 등록합니다(`--python`으로 바꿀 수 있음). `python`이라는 이름만 등록하면 훅을 실행하는 쪽의 PATH에 따라 달라지고, Windows에서는 Microsoft Store 안내용 실행 파일이 잡힐 수 있기 때문입니다.
 - 등록하기 전에 그 명령을 임시 디렉터리를 상대로 한 번 실행해 봅니다(`실행 점검`). 실패하면 `settings.json`을 바꾸지 않습니다.
 
 등록되는 명령은 `python -I -c <실행기> <훅 경로>` 형태입니다. `python <훅 경로>`로 등록하면 훅 파일이 없어졌을 때 Python이 종료 코드 2로 끝나는데, Claude Code는 `UserPromptSubmit` 훅의 종료 코드 2를 "프롬프트 차단"으로 처리합니다. 실행기를 거치면 같은 상황이 일반 오류(종료 코드 1)가 되어 프롬프트는 그대로 처리되고 훅 오류만 표시됩니다(2.1.332에서 두 경우 모두 확인). `-I`는 작업 디렉터리의 `json.py` 같은 파일이 표준 라이브러리를 가리지 못하게 합니다.
+
+실행기는 훅을 `importlib`의 소스 파일 로더로 불러옵니다. 그래서 Python이 컴파일한 훅을 `~/.claude/hooks/__pycache__/ctx_index.<버전>.pyc`에 저장해 두고, 훅 파일의 수정 시각과 크기가 그대로인 동안 다시 씁니다. 호출마다 하던 훅 소스 컴파일(Linux에서 12~16ms)이 빠집니다. 캐시를 만들 수 없거나 읽을 수 없으면 예전처럼 매번 컴파일할 뿐 훅은 그대로 동작합니다. 설치 직후의 `실행 점검`이 캐시를 미리 만들어 두며, 설치 출력과 `--status`의 `바이트코드 캐시:` 줄에서 상태를 볼 수 있습니다.
 
 새로 시작하는 Claude Code 세션부터 적용됩니다. 상태 확인과 제거는 다음과 같습니다.
 
@@ -131,7 +133,7 @@ python3 tools/install_hook.py --uninstall
 
 - 프로젝트 설정에만 등록하려면 `--settings <프로젝트>/.claude/settings.json`을 줍니다.
 - 기본 형식(`--form exec`, 셸을 거치지 않는 `command` + `args`)이 동작하지 않는 컴퓨터에서는 `--form powershell` 또는 `--form bash`(Git Bash)로 다시 실행합니다. 두 형식은 대비용이며 Windows에서는 확인하지 못했습니다.
-- 제거해도 복사해 둔 훅 파일과 `~/.claude/ctx-index`의 기록은 지우지 않습니다.
+- 제거해도 복사해 둔 훅 파일(옆의 `__pycache__`에 있는 바이트코드 캐시 포함)과 `~/.claude/ctx-index`의 기록은 지우지 않습니다.
 
 ### 턴 파일 읽기 권한 (권장)
 
@@ -199,7 +201,7 @@ py -3.12 lab/proto/sim_replay.py -q
 py -3.12 -u lab/proto/sim_fold.py
 ```
 
-**3. 훅 실행 시간** — 훅 1회 실행의 중앙값을 잽니다(Linux 기준 1.1.0은 40~46ms).
+**3. 훅 실행 시간** — 훅 1회 실행의 중앙값을 잽니다. Linux 기준으로 등록 형식의 줄(`installed …`)은 캐시가 있을 때 26~30ms, 이전 실행기로는 39~43ms였습니다(⑤ 보고서 13.3절).
 
 ```bash
 py -3.12 tests/bench_hook.py
@@ -215,7 +217,7 @@ py -3.12 tools/install_hook.py --dry-run
 py -3.12 tools/install_hook.py
 ```
 
-`실행 점검: 통과`가 나와야 합니다. `실패`가 나오면 `settings.json`은 바뀌지 않은 상태이니, 출력 내용을 알려 주시고 `--form powershell`로 다시 시도해 보세요. 설치 도우미는 자기를 실행한 Python을 훅에 등록합니다. 이미 다른 버전(예: `C:\Python314\python.exe`)으로 훅을 돌리고 있고 그대로 두려면 그 Python으로 설치 도우미를 실행하거나 `--python`으로 지정합니다.
+`실행 점검: 통과`가 나와야 합니다. 이어서 `바이트코드 캐시: ctx_index.cpython-312.pyc (훅 파일과 맞음)`(등록한 Python에 따라 `cpython-314` 등)이 나오면 캐시가 동작하는 것입니다. `없음 — 실행 점검 뒤에도 …`이 나오면 훅은 동작하지만 캐시를 쓰지 못하는 상태이니 그 줄을 알려 주세요. 설치 뒤 `--status`에서도 같은 줄과 등록 형식(`<launcher>`, 이전 형식이면 `<launcher(이전 형식)>`)을 볼 수 있습니다. `실패`가 나오면 `settings.json`은 바뀌지 않은 상태이니, 출력 내용을 알려 주시고 `--form powershell`로 다시 시도해 보세요. 설치 도우미는 자기를 실행한 Python을 훅에 등록합니다. 이미 다른 버전(예: `C:\Python314\python.exe`)으로 훅을 돌리고 있고 그대로 두려면 그 Python으로 설치 도우미를 실행하거나 `--python`으로 지정합니다.
 
 **5. 실제 세션에서 확인** — Claude Code를 새로 시작해 다음을 봅니다.
 
@@ -246,7 +248,7 @@ python3 -m unittest discover -s tests
 | --- | --- | --- |
 | `tests/test_ctx_index.py` | 훅: lab 검사 37개 이식, 원칙 1~5, 보완 필수 사항 1~4, 접기 · 상한, 예외 방어(별도 프로세스), 진단 기록, 프로토타입과의 일치, 서브에이전트 압축(지시 파일), 느린 호출의 구간 기록 | 214 |
 | `tests/test_ctx_index_measure.py` | 측정 스크립트: 참조 횟수를 미리 아는 합성 트랜스크립트와 기대값 비교, 파일 역할 · 에이전트 압축 · 제외 · 느린 호출 | 46 |
-| `tests/test_install_hook.py` | 설치 도우미: 병합 · 백업 · 중복 방지, 등록한 명령의 실제 실행 | 29 |
+| `tests/test_install_hook.py` | 설치 도우미: 병합 · 백업 · 중복 방지, 등록한 명령의 실제 실행, 바이트코드 캐시(사용 · 손상 · 동시 실행 · 갱신 때 정리) | 37 |
 | `tests/fixtures/captures/` | Claude Code 2.1.332에서 채집한 실제 훅 페이로드(`lab/captures/v2`와 같은 내용) | — |
 | `tests/bench_hook.py` | 훅 1회 실행 시간 측정(테스트가 아니며 따로 실행) | — |
 
@@ -260,7 +262,7 @@ python3 -m unittest discover -s tests
 | [`tools/install_hook.py`](tools/install_hook.py) | 설치 도우미 — `settings.json` 병합 등록, 백업, 상태 확인, 제거 |
 | [`tools/ctx_index_measure.py`](tools/ctx_index_measure.py) | 실사용 측정 스크립트 |
 | `tests/` | 테스트 스위트와 실측 페이로드 픽스처 |
-| [`docs/phase5-report.md`](docs/phase5-report.md) | ⑤ 보고서 — 1단계 개선(측정 보정 · 서브에이전트 지시 안내 · 지연 구간 기록): 승인 내역, 명세 변경, 설계, lab 근거, 검증, 미검증 항목, 역제안 |
+| [`docs/phase5-report.md`](docs/phase5-report.md) | ⑤ 보고서 — 1단계 개선(측정 보정 · 서브에이전트 지시 안내 · 지연 구간 기록 · 바이트코드 캐시): 승인 내역, 명세 변경, 설계, lab 근거, 검증, 미검증 항목, 역제안 |
 | [`docs/phase4-report.md`](docs/phase4-report.md) | ④ 보고서 — 구현 결과, 검증, 명세 항목 대응 표, 미검증 항목, 역제안 |
 | [`docs/phase3-report.md`](docs/phase3-report.md) | ③ 보고서 — 과제 명세, 실측 이벤트 스키마, 구현 계획, 승인된 역제안 |
 | [`lab/`](lab/README.md) | 사전 검증 자료 — 프로토타입(`lab/proto/`), 실측 캡처(`lab/captures/`), 캡처 도구(`lab/probe/`) |
@@ -280,7 +282,7 @@ python3 -m unittest discover -s tests
 - [x] ④ 실사용 측정 스크립트(턴 파일 · 트랜스크립트 참조 횟수)
 - [x] 설치 도우미와 설치 · 사용법 문서화
 - [x] 1~2주 실사용 측정과 A/B 평가([lab/ctxeval](lab/ctxeval/README.md))
-- [x] ⑤ 1단계 개선: 측정 보정, 서브에이전트 압축 때 처음 받은 지시 안내, 느린 호출의 구간 기록
+- [x] ⑤ 1단계 개선: 측정 보정, 서브에이전트 압축 때 처음 받은 지시 안내, 느린 호출의 구간 기록, 등록 명령의 바이트코드 캐시
 - [ ] Windows 11 실기 검증 ([확인 절차](#windows-확인-절차))
 - [ ] 1.1.0 실사용 후 측정 결과 검토(에이전트 지시 파일 참조, 느린 호출의 원인)
 
@@ -291,7 +293,7 @@ python3 -m unittest discover -s tests
 - `/clear`와 `--fork-session` 이후에는 새 세션 ID가 발급되어 색인이 새로 시작됩니다. 이전 색인은 원래 디렉터리에 남습니다.
 - 트랜스크립트 JSONL은 공식 문서에 없는 포맷이라 폴백 경로(답변이 페이로드에 없을 때, `UserPromptSubmit` 없이 시작된 턴의 요청 복원)에서만 사용합니다.
 - 저장 경로 전체에 쓸 수 없으면 오류를 남길 곳도 없어, 훅은 조용히 exit 0으로 끝납니다.
-- 1.1.0은 1.0.0보다 훅 1회 실행이 4~5ms 느립니다(Linux). 등록 형식이 호출마다 훅 소스를 컴파일하는데 파일이 커졌기 때문입니다([⑤ 보고서 7.5절](docs/phase5-report.md#75-훅-1회-실행-시간)).
+- 바이트코드 캐시는 CPython의 규칙대로 훅 파일의 수정 시각(초)과 크기로만 검증합니다. 같은 초 안에 크기가 같은 내용으로 바뀌면 알아채지 못하므로, 설치 도우미는 복사본을 갱신할 때 그 캐시를 지웁니다. Windows에서 캐시가 실제로 쓰이는지는 아직 확인하지 못했습니다([⑤ 보고서 13절](docs/phase5-report.md#13-바이트코드-캐시-10절-1번)).
 - 서브에이전트에 대해서는 처음 받은 지시만 저장합니다. 에이전트가 작업 중에 만든 중간 결과는 대상이 아닙니다.
 
 전체 목록은 [④ 보고서 5절](docs/phase4-report.md#5-별도-표기-항목)과 [⑤ 보고서 8 · 9절](docs/phase5-report.md#8-한계)에 있습니다.
