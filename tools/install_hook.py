@@ -42,7 +42,9 @@ The bytecode cache
   that goes wrong on that path makes the launcher compile the source, as the previous launcher did
   on every call. Under -I, PYTHONDONTWRITEBYTECODE and PYTHONPYCACHEPREFIX are ignored, so the cache
   is always in that place. A change that keeps the size within the same second would go unnoticed,
-  so the installer removes the old caches whenever it refreshes the copy.
+  so whenever the installer refreshes the copy it gives the new copy a modification time in a later
+  whole second than the copy it replaces - then no cache of an older copy can match it, not even one
+  that a hook call still compiling the old copy writes afterwards - and removes the old caches.
 
 Forms (--form)
   exec        "command" + "args", started without a shell (default; verified on Linux only)
@@ -229,27 +231,39 @@ def cache_state(pyc, hook):
     return "ok"
 
 
-CACHE_STATES = {"ok": "훅 파일과 맞음", "stale": "훅 파일과 다름 — 다음 실행 때 다시 만듭니다",
+CACHE_STATES = {"ok": "훅 파일과 맞음",
+                "stale": "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다",
                 "damaged": "손상됨 — 지우면 다음 실행 때 다시 만듭니다(그때까지 호출마다 컴파일)",
                 "unknown": "형식을 확인할 수 없음"}
 
 
-def cache_note(hook, after_run=False):
-    """One line about the bytecode cache of a hook file, for --status and after the self-test."""
+def cache_note(hook, after_run=False, tag=None):
+    """One line about the bytecode cache of a hook file. Right after the self-test (after_run; tag: the cache tag
+    of the registered interpreter, None if it keeps none): about that interpreter's cache only, so that a cache
+    another version left there is not taken for it. For --status: about every cache there."""
+    where = os.path.join(os.path.dirname(hook), "__pycache__")
     found = [p for p in cache_files(hook) if p.lower().endswith(".pyc")]
-    if not found:
-        where = os.path.join(os.path.dirname(hook), "__pycache__")
-        if after_run:
+    if after_run:
+        if not tag:
+            return "없음 — 등록한 Python은 바이트코드 캐시를 쓰지 않습니다. 훅은 그대로 동작하지만 호출마다 컴파일합니다."
+        name = ("%s.%s.pyc" % (os.path.splitext(os.path.basename(hook))[0], tag)).lower()
+        found = [p for p in found if os.path.basename(p).lower() == name]
+        if not found:
             return ("없음 — 실행 점검 뒤에도 %s 에 만들어지지 않았습니다(쓸 수 없는 위치로 보입니다). "
                     "훅은 그대로 동작하지만 호출마다 컴파일합니다." % where)
-        return "없음 (등록된 명령이 처음 실행될 때 %s 에 만들어집니다)" % where
+    elif not found:
+        if os.path.exists(where) and not os.path.isdir(where):
+            return "없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다. 훅은 그대로 동작하지만 호출마다 컴파일합니다." % where
+        return ("없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 그곳에 쓸 수 없는 것이고, "
+                "훅은 호출마다 컴파일합니다)" % where)
     return ", ".join("%s (%s)" % (os.path.basename(p), CACHE_STATES[cache_state(p, hook)]) for p in found)
 
 
 def clear_cache(hook):
     """Remove this hook file's bytecode caches and leftovers (see cache_files); returns how many went. A file
-    that another process holds open right now (Windows) stays: CPython compares a cache with the source's
-    modification time and size before it uses it (cache_state)."""
+    that another process holds open right now (Windows) stays. It is not taken for the refreshed copy, because
+    install() gives that copy a modification time in a later whole second (replace_file's later_than), and
+    CPython uses a cache only while the source's modification time in whole seconds and size match it."""
     removed = 0
     for p in cache_files(hook):
         try:
@@ -395,14 +409,29 @@ def serialize(settings, raw):
     return out.replace("\n", newline).encode("utf-8")
 
 
-def replace_file(path, data):
-    """Write atomically: a reader sees the old file or the new one, never a partial one."""
+def move_past(path, mtime):
+    """Give path a modification time in a later whole second than mtime (an st_mtime) unless it has one already.
+    Best effort: where the time cannot be set, the file keeps its own."""
+    try:
+        st = os.stat(path)
+        if int(st.st_mtime) <= int(mtime):
+            os.utime(path, (st.st_atime, int(mtime) + 1))
+    except (OSError, OverflowError, ValueError):
+        pass
+
+
+def replace_file(path, data, later_than=None):
+    """Write atomically: a reader sees the old file or the new one, never a partial one. With later_than (the
+    st_mtime of the file being replaced) the new file gets a modification time in a later whole second, set
+    before it takes the old one's place (see install)."""
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
     tmp = os.path.join(d, ".%s.tmp%d" % (os.path.basename(path), os.getpid()))
     with open(tmp, "wb") as f:
         f.write(data)
     try:
+        if later_than is not None:
+            move_past(tmp, later_than)
         for i in range(20):
             try:
                 os.replace(tmp, path)
@@ -446,19 +475,20 @@ def default_python():
 
 
 def check_python(python):
-    """The interpreter must start in isolated mode and be new enough."""
+    """The interpreter must start in isolated mode and be new enough. (version, its bytecode cache tag or None)."""
     try:
-        cp = subprocess.run([python, "-I", "-c", "import sys;print('%d.%d.%d'%sys.version_info[:3])"],
+        cp = subprocess.run([python, "-I", "-c", "import sys;print('%d.%d.%d'%sys.version_info[:3]);print(sys.implementation.cache_tag)"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
         raise InstallError("Python 인터프리터를 실행할 수 없습니다: %s (%s)" % (python, e))
-    version = cp.stdout.decode("ascii", "replace").strip()
+    out = cp.stdout.decode("ascii", "replace").split()
+    version = out[0] if out else ""
     parts = version.split(".")
     if cp.returncode != 0 or len(parts) != 3 or not all(p.isdigit() for p in parts):
-        raise InstallError("Python 인터프리터가 예상과 다르게 응답했습니다: %s (종료 코드 %s, 출력 %r)" % (python, cp.returncode, version[:80]))
+        raise InstallError("Python 인터프리터가 예상과 다르게 응답했습니다: %s (종료 코드 %s, 출력 %r)" % (python, cp.returncode, " ".join(out)[:80]))
     if (int(parts[0]), int(parts[1])) < (3, 8):
         raise InstallError("Python 3.8 이상이 필요합니다: %s 은(는) %s 입니다." % (python, version))
-    return version
+    return version, (out[1] if len(out) > 1 and out[1] != "None" else None)
 
 
 def find_bash():
@@ -563,9 +593,10 @@ def status(settings_path, source):
         say("등록되지 않은 이벤트: %s" % ", ".join(missing))
     if doubled:
         say("중복 등록된 이벤트: %s" % ", ".join(doubled))
-    paths = set()
+    paths = {}                                                   # hook file -> launchers of the registrations naming it
     for _e, _gi, _hi, _m, h in ours:
-        paths.update(hook_paths(h))
+        for p in hook_paths(h):
+            paths.setdefault(p, set()).add(launcher_of(h))
     kinds = set(launcher_of(h) for _e, _gi, _hi, _m, h in ours)
     for p in sorted(paths):
         if not os.path.isfile(p):
@@ -574,7 +605,7 @@ def status(settings_path, source):
         if source and os.path.isfile(source):
             same = same_file_content(p, source)
             say("  훅 파일: %s (버전 %s, 저장소의 훅과 %s)" % (p, hook_version(p), "같음" if same else "다름 — 설치를 다시 실행하면 갱신됩니다"))
-        if "current" in kinds:
+        if "current" in paths[p]:                                # only the current launcher keeps a cache
             say("  바이트코드 캐시: %s" % cache_note(p))
     if "legacy" in kinds:
         say("  이전 형식의 실행기로 등록되어 있어 호출마다 훅을 컴파일합니다. 설치를 다시 실행하면 바이트코드 캐시를 쓰는 형식으로 바뀝니다.")
@@ -615,7 +646,7 @@ def install(a):
         python, note = default_python()
     if not os.path.isfile(python):
         raise InstallError("Python 인터프리터를 찾을 수 없습니다: %s" % python)
-    version = check_python(python)
+    version, tag = check_python(python)
     settings, raw = read_settings(settings_path)
     if a.in_place:
         target = source
@@ -647,9 +678,16 @@ def install(a):
         say("--dry-run: 파일을 바꾸지 않았습니다.")
         return 0
     if copy_needed:
+        # CPython takes a cache for its source while the modification time (whole seconds) and size match. A copy in
+        # a later second than the one it replaces matches no cache of an older copy: not one that clear_cache cannot
+        # remove, nor one that a hook call still compiling the old copy writes after clear_cache.
+        try:
+            replaced = os.stat(target).st_mtime
+        except OSError:
+            replaced = None
         with open(source, "rb") as f:
-            replace_file(target, f.read())
-        clear_cache(target)                                      # a change in the same second that keeps the size would pass CPython's check
+            replace_file(target, f.read(), later_than=replaced)
+        clear_cache(target)
     if not a.no_selftest:                                        # before settings.json is touched
         ok, detail = self_test(entry, a.form)
         if ok is None:
@@ -657,7 +695,7 @@ def install(a):
         elif ok:
             say("실행 점검: 통과 — " + detail)
             if launcher_of(entry) == "current":
-                say("바이트코드 캐시: " + cache_note(target, after_run=True))
+                say("바이트코드 캐시: " + cache_note(target, after_run=True, tag=tag))
         else:
             say("실행 점검: 실패 — " + detail)
             say("  이 형식의 명령이 이 컴퓨터에서 동작하지 않아 설정 파일은 바꾸지 않았습니다.")

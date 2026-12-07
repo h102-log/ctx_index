@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
 from unittest import mock
 
@@ -51,6 +53,14 @@ def without_ours(settings):
     s = copy.deepcopy(settings)
     inst.remove_ours(s)
     return s
+
+
+def launcher_cache(source):
+    """Where the registered command keeps the cache of the interpreter running the tests: __pycache__ next to the
+    file. It runs with -I, so PYTHONPYCACHEPREFIX and optimisation do not apply to it - unlike
+    importlib.util.cache_from_source, which follows this process's settings."""
+    d, name = os.path.split(source)
+    return os.path.join(d, "__pycache__", "%s.%s.pyc" % (os.path.splitext(name)[0], sys.implementation.cache_tag))
 
 
 class InstallCase(unittest.TestCase):
@@ -305,7 +315,7 @@ class Install(InstallCase):
         self.assertEqual(cp.returncode, 0, cp.text)
         self.assertIn("실행 점검: 통과", cp.text)
         self.assertIn("바이트코드 캐시: ctx_index.%s.pyc (훅 파일과 맞음)" % sys.implementation.cache_tag, cp.text)
-        self.assertTrue(os.path.isfile(importlib.util.cache_from_source(os.path.join(cfg, "hooks", "ctx_index.py"))))
+        self.assertTrue(os.path.isfile(launcher_cache(os.path.join(cfg, "hooks", "ctx_index.py"))))
         (h,) = [h for e, _m, h in ours(self.load(settings)) if e == "Stop"]
         self.assertEqual(h["args"][-1], os.path.join(cfg, "hooks", "ctx_index.py"))
         self.assertIn("사용자 홍 길동".encode("utf-8"), self.read(settings))
@@ -378,7 +388,7 @@ class RegisteredCommand(InstallCase):
         self.assertIn("0001.md 0.1KB | 등록된 명령으로 실행 🙂 → 등록된 명령의 답변입니다.", text)
         with open(os.path.join(base, S.SID, "turns", "0001.md"), "rb") as f:
             self.assertIn("등록된 명령으로 실행 🙂".encode("utf-8"), f.read())
-        self.assertTrue(os.path.isfile(importlib.util.cache_from_source(os.path.join(self.cfg, "hooks", "ctx_index.py"))))
+        self.assertTrue(os.path.isfile(launcher_cache(os.path.join(self.cfg, "hooks", "ctx_index.py"))))
         # the hook file disappears: the prompt must not be blocked (exit status 2 would block it), and the bytecode
         # cache that is still there must not run in its place
         cp = self.run_registered(form, S.ups("훅 파일이 없을 때", "p2"), base, break_hook=True)
@@ -427,7 +437,7 @@ class BytecodeCache(InstallCase):
     def setUp(self):
         super().setUp()
         self.target = os.path.join(self.cfg, "hooks", "ctx_index.py")
-        self.pyc = importlib.util.cache_from_source(self.target)            # the cache of the interpreter running the tests
+        self.pyc = launcher_cache(self.target)                              # the cache of the interpreter running the tests
         self.base = os.path.join(self.root, "ctx")
 
     def install(self, *args):
@@ -439,9 +449,10 @@ class BytecodeCache(InstallCase):
         (h,) = [h for e, _m, h in ours(self.load()) if e == "UserPromptSubmit"]
         return inst.command_line(h, "exec")
 
-    def start(self, argv, payload, cwd=None):
+    def start(self, argv, payload, cwd=None, env=None):
         return subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False).encode("utf-8"), stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, env=dict(os.environ, CTX_INDEX_DIR=self.base), cwd=cwd or self.root, timeout=120)
+                              stderr=subprocess.PIPE, env=dict(os.environ, CTX_INDEX_DIR=self.base, **(env or {})),
+                              cwd=cwd or self.root, timeout=120)
 
     def header(self, source):
         """What CPython writes before the code: magic, flags 0 (timestamp-based), source mtime and size."""
@@ -479,6 +490,9 @@ class BytecodeCache(InstallCase):
 
     def test_i_an_unusable_cache_never_stops_the_hook(self):
         self.install()
+        # after the self-test only the registered interpreter's cache counts, not one another version left there
+        self.assertIn("없음 — 실행 점검 뒤에도", inst.cache_note(self.target, after_run=True, tag="cpython-30"))
+        self.assertIn("캐시를 쓰지 않습니다", inst.cache_note(self.target, after_run=True, tag=None))
         head = self.header(self.target)
         magic = bytes([(importlib.util.MAGIC_NUMBER[0] + 1) % 256]) + importlib.util.MAGIC_NUMBER[1:]
         cases = [("damaged-body", head + b"\xff\xfe not marshal data", "damaged"),          # the launcher compiles instead
@@ -498,7 +512,8 @@ class BytecodeCache(InstallCase):
             pass
         self.assert_hook_ran(self.start(self.registered(), S.ups("캐시 자리에 파일", sid="cache-blocked")), "cache-blocked")
         self.assertTrue(os.path.isfile(os.path.dirname(self.pyc)))
-        self.assertIn("바이트코드 캐시: 없음 (", self.cli("--status").text)
+        self.assertIn("바이트코드 캐시: 없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다" % os.path.dirname(self.pyc),
+                      self.cli("--status").text)
         cp = self.install()                                                         # still installs; says why there is no cache
         self.assertIn("바이트코드 캐시: 없음 — 실행 점검 뒤에도", cp.text)
 
@@ -508,7 +523,7 @@ class BytecodeCache(InstallCase):
         with open(probe, "wb") as f:
             f.write(b"import json, sys\n"
                     b"sys.stdout.write(json.dumps([__name__, __file__, sorted(globals()), sys._getframe().f_code.co_filename]))\n")
-        pyc = importlib.util.cache_from_source(probe)
+        pyc = launcher_cache(probe)
 
         def globals_seen(launcher):
             cp = subprocess.run([sys.executable, "-I", "-c", launcher, probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -553,6 +568,68 @@ class BytecodeCache(InstallCase):
         self.install("--hook", src)                                                 # nothing to refresh: nothing removed
         self.assertEqual(self.listing(), before)
 
+    def test_i_a_refreshed_copy_is_never_taken_for_the_copy_it_replaced(self):
+        """CPython takes a cache while its source's modification time in whole seconds and size match. A cache of the
+        replaced copy - one that a hook call still compiling it writes after the refresh, or one that could not be
+        removed - must not match a new copy of the same size, so the refresh moves the copy into a later second."""
+        src = os.path.join(self.root, "src", "ctx_index.py")
+        os.makedirs(os.path.dirname(src))
+        with open(S.HOOK, "rb") as f:
+            hook = f.read()
+        with open(src, "wb") as f:
+            f.write(hook + b"\n# copy A\n")
+        self.install("--hook", src)
+        later = int(time.time()) + 1000                                             # the copy about to be replaced, dated ahead
+        os.utime(self.target, (later, later))
+        old_header = self.header(self.target)                                       # what a late cache write for it carries
+        with open(src, "wb") as f:
+            f.write(hook + b"\n# copy B\n")                                         # another hook of the same size
+        cp = self.install("--hook", src)
+        self.assertIn("복사합니다 (기존 복사본을 갱신)", cp.text)
+        self.assertEqual(self.read(self.target), self.read(src))
+        self.assertEqual(int(os.stat(self.target).st_mtime), later + 1)
+        marker = marshal.dumps(compile("import sys\nsys.stdout.write('from-cache')\n", self.target, "exec"))
+        self.plant(old_header + marker)
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "stale")
+        self.assert_hook_ran(self.start(self.registered(), S.ups("갱신 뒤", sid="after-refresh")), "after-refresh")
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "ok")
+
+    def test_i_status_shows_a_cache_line_only_for_hook_files_the_current_launcher_starts(self):
+        self.install()
+        other = os.path.join(self.root, "other", "ctx_index.py")
+        os.makedirs(os.path.dirname(other))
+        shutil.copyfile(S.HOOK, other)
+        s = self.load()
+        for event, _m, h in ours(s):
+            if event == "Stop":
+                h["args"][2:] = [inst.LEGACY_LAUNCHERS[0], other]
+            elif event == "SessionStart":
+                h["args"] = [other]                                                 # "python <hook>", as written by hand
+        self.write(s)
+        with open(self.pyc + ".123", "wb") as f:                                    # a leftover of an interrupted cache write
+            f.write(b"planted")
+        cp = self.cli("--status")
+        self.assertEqual(cp.returncode, 0, cp.text)
+        lines = cp.text.splitlines()
+        self.assertEqual([line for line in lines if "바이트코드 캐시:" in line],
+                         ["  바이트코드 캐시: %s (훅 파일과 맞음)" % os.path.basename(self.pyc)])
+        version = inst.hook_version(S.HOOK)
+        i = lines.index("  훅 파일: %s (버전 %s, 저장소의 훅과 같음)" % (self.target, version))
+        self.assertTrue(lines[i + 1].startswith("  바이트코드 캐시:"))                # under the file the current launcher starts
+        self.assertIn("  훅 파일: %s (버전 %s, 저장소의 훅과 같음)" % (other, version), lines)
+        self.assertIn("이전 형식의 실행기로 등록되어 있어", cp.text)
+
+    def test_i_the_cache_goes_next_to_the_hook_whatever_the_environment_says(self):
+        """-I: PYTHONDONTWRITEBYTECODE, PYTHONPYCACHEPREFIX and PYTHONOPTIMIZE do not apply to the registered command."""
+        self.install()
+        shutil.rmtree(os.path.dirname(self.pyc))
+        prefix = os.path.join(self.root, "prefix")
+        env = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": prefix, "PYTHONOPTIMIZE": "2"}
+        self.assert_hook_ran(self.start(self.registered(), S.ups("환경 변수", sid="cache-env"), env=env), "cache-env")
+        self.assertEqual(os.listdir(os.path.dirname(self.pyc)), [os.path.basename(self.pyc)])
+        self.assertEqual(inst.cache_state(self.pyc, self.target), "ok")
+        self.assertFalse(os.path.exists(prefix))
+
     def test_i_simultaneous_first_runs_leave_one_good_cache(self):
         self.install()
         shutil.rmtree(os.path.dirname(self.pyc))
@@ -591,7 +668,7 @@ class BytecodeCache(InstallCase):
             f.write(b"x = 1\n")
         code = marshal.dumps(compile("x = 1\n", hook, "exec"))
         head = self.header(hook)
-        pyc = importlib.util.cache_from_source(hook)
+        pyc = launcher_cache(hook)
         other = os.path.join(os.path.dirname(pyc), "ctx_index.cpython-30.pyc")        # another interpreter: header only
         os.makedirs(os.path.dirname(pyc))
         cases = [(pyc, head + code, "ok"), (pyc, head[:8] + b"\0\0\0\0" + head[12:] + code, "stale"),
@@ -604,6 +681,16 @@ class BytecodeCache(InstallCase):
                 with open(path, "wb") as f:
                     f.write(data)
                 self.assertEqual(inst.cache_state(path, hook), state)
+        real_stat = os.stat
+        for mtime in (-100000.7, 2 ** 32 + 12345.9, 1700000000.7):                  # CPython keeps whole seconds in 32 bits
+            def fake_stat(path, *args, _mtime=mtime, **kwargs):
+                return types.SimpleNamespace(st_mtime=_mtime, st_size=6) if path == hook else real_stat(path, *args, **kwargs)
+            for second, state in ((int(mtime), "ok"), (int(mtime) + 1, "stale")):
+                with self.subTest(mtime=mtime, state=state):
+                    with open(pyc, "wb") as f:
+                        f.write(head[:8] + (second & 0xFFFFFFFF).to_bytes(4, "little") + (6).to_bytes(4, "little") + code)
+                    with mock.patch.object(os, "stat", fake_stat):
+                        self.assertEqual(inst.cache_state(pyc, hook), state)
         self.assertEqual(inst.cache_state(os.path.join(self.root, "nope.pyc"), hook), "unknown")
         self.assertEqual(inst.cache_files(hook), sorted([pyc, other]))
         self.assertEqual(inst.cache_files(os.path.join(self.root, "nowhere", "ctx_index.py")), [])
