@@ -641,10 +641,12 @@ class BytecodeCache(InstallCase):
 
         def spy(src, dst):
             seen.append(int(os.stat(src).st_mtime))                                 # the time it has when it takes the old one's place
+            if len(seen) == 1:                                                      # as a Windows sharing violation: replace_file tries again
+                raise PermissionError(13, "in use")
             return real_replace(src, dst)
         with mock.patch.object(inst.os, "replace", side_effect=spy):
             inst.replace_file(copy_path, b"y", later_than=later)
-        self.assertTrue(seen)
+        self.assertGreaterEqual(len(seen), 2)
         self.assertEqual(set(seen), {int(later) + 1})                               # set before: every attempt (retries too) has it
         self.assertEqual(int(os.stat(copy_path).st_mtime), int(later) + 1)
         self.assertEqual((self.read(copy_path), os.listdir(os.path.dirname(copy_path))), (b"y", ["ctx_index.py"]))
@@ -672,15 +674,20 @@ class BytecodeCache(InstallCase):
         self.assertNotIn(inst.CACHE_STATES["stale"], note)                         # the self-test was the run that did not rebuild it
         stale_label = "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(%s)" % REBUILT_IF
         self.assertEqual(inst.cache_note(self.target), "%s (%s)" % (name, stale_label))   # --status: another run may still rebuild it
-        # --status names every cache there: another version's, and one for optimised runs (-O), which the registered
-        # command never reads, writes or rebuilds, so it gets no state and no promise
+        # --status names every cache there: another version's, and those for optimised runs (-O, -OO; of any version),
+        # which the registered command never reads, writes or rebuilds, so they get no state and no promise
         other = os.path.join(cache_dir, "ctx_index.cpython-30.pyc")
         with open(other, "wb") as f:
             f.write(self.header(self.target) + b"x")
         opt = os.path.join(cache_dir, "ctx_index.%s.opt-1.pyc" % sys.implementation.cache_tag)
         shutil.copyfile(self.pyc, opt)                                              # as stale as the other one
-        self.assertEqual(inst.cache_note(self.target), "%s (훅 파일과 맞음), %s (최적화 실행(-O)용 캐시 — 등록된 명령은 이 파일을 읽거나 "
-                         "쓰지 않습니다), %s (%s)" % (os.path.basename(other), os.path.basename(opt), name, stale_label))
+        other_opt = os.path.join(cache_dir, "ctx_index.cpython-30.opt-2.pyc")
+        shutil.copyfile(other, other_opt)                                           # matches, but it is not the registered one's
+        opt_note = "최적화 실행(-O)용 캐시 — 등록된 명령은 이 파일을 읽거나 쓰지 않습니다"
+        self.assertEqual(inst.cache_note(self.target), "%s (%s), %s (훅 파일과 맞음), %s (%s), %s (%s)" % (
+            os.path.basename(other_opt), opt_note, os.path.basename(other), os.path.basename(opt), opt_note, name, stale_label))
+        # after the self-test only the registered interpreter's cache counts, not its cache for optimised runs
+        self.assertEqual(inst.cache_note(self.target, after_run=True, tag=sys.implementation.cache_tag), note)
         shutil.rmtree(cache_dir)
         missing = "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)" % (cache_dir, inst.WHY_NO_CACHE)
         self.assertEqual(inst.cache_note(self.target), missing)
