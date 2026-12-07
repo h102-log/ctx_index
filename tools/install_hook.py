@@ -246,6 +246,10 @@ CACHE_STATES = {"ok": "훅 파일과 맞음",
 # Why the registered interpreter left no up-to-date cache next to the hook although it ran there.
 WHY_NO_CACHE = ("그곳에 쓸 수 없거나, 등록한 Python의 시작 설정(sitecustomize · .pth)이 바이트코드 캐시를 끄거나 다른 곳에 두게 한 "
                 "것으로 보입니다. 훅은 그대로 동작하지만, 캐시를 다른 곳에 두는 경우가 아니면 호출마다 컴파일합니다")
+# A cache for optimised runs (python -O: <name>.<tag>.opt-N.pyc). The registered command runs without -O, and -I makes it
+# ignore PYTHONOPTIMIZE, so it never reads, writes or rebuilds one: --status names such a file without a state or a promise.
+OPT_CACHE = re.compile(r"\.opt-\d+\.pyc$", re.I)
+OPT_NOTE = "최적화 실행(-O)용 캐시 — 등록된 명령은 이 파일을 읽거나 쓰지 않습니다"
 
 
 def cache_note(hook, after_run=False, tag=None):
@@ -254,7 +258,7 @@ def cache_note(hook, after_run=False, tag=None):
     another version left there is not taken for it. That interpreter has just run the hook, so a cache of it that
     is still missing will not appear on the next call either, and one that is still stale was either written
     late by a hook call racing the refresh (the next call rebuilds it) or is not rewritten at all. For --status:
-    about every cache there."""
+    about every cache there (one for optimised runs only named, see OPT_NOTE)."""
     where = os.path.join(os.path.dirname(hook), "__pycache__")
     found = [p for p in cache_files(hook) if p.lower().endswith(".pyc")]
     if after_run:
@@ -275,7 +279,8 @@ def cache_note(hook, after_run=False, tag=None):
             return ("없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다. 훅은 그대로 동작하지만, 훅을 실행하는 Python의 시작 설정"
                     "(sitecustomize · .pth)이 캐시를 다른 곳에 두게 한 경우가 아니면 호출마다 컴파일합니다." % where)
         return "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)" % (where, WHY_NO_CACHE)
-    return ", ".join("%s (%s)" % (os.path.basename(p), CACHE_STATES[cache_state(p, hook)]) for p in found)
+    return ", ".join("%s (%s)" % (os.path.basename(p), OPT_NOTE if OPT_CACHE.search(p) else CACHE_STATES[cache_state(p, hook)])
+                     for p in found)
 
 
 def clear_cache(hook):

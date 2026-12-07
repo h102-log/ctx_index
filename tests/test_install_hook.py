@@ -518,6 +518,9 @@ class BytecodeCache(InstallCase):
             os.path.basename(self.pyc), REBUILT_IF)
         self.assertIn("바이트코드 캐시: " + damaged, self.cli("--status").text)
         self.assertEqual(inst.cache_note(self.target, after_run=True, tag=sys.implementation.cache_tag), damaged)
+        self.plant(head[:4] + b"\x03\0\0\0" + b"\0" * 8 + marshal.dumps(compile("pass", self.target, "exec")))  # hash-based
+        self.assertEqual(inst.cache_note(self.target, after_run=True, tag=sys.implementation.cache_tag),
+                         "%s (형식을 확인할 수 없음)" % os.path.basename(self.pyc))
         shutil.rmtree(os.path.dirname(self.pyc))
         with open(os.path.dirname(self.pyc), "wb"):                                 # a file where __pycache__ belongs
             pass
@@ -641,7 +644,8 @@ class BytecodeCache(InstallCase):
             return real_replace(src, dst)
         with mock.patch.object(inst.os, "replace", side_effect=spy):
             inst.replace_file(copy_path, b"y", later_than=later)
-        self.assertEqual(seen, [int(later) + 1])                                    # set before, not after: no call sees it earlier
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {int(later) + 1})                               # set before: every attempt (retries too) has it
         self.assertEqual(int(os.stat(copy_path).st_mtime), int(later) + 1)
         self.assertEqual((self.read(copy_path), os.listdir(os.path.dirname(copy_path))), (b"y", ["ctx_index.py"]))
 
@@ -661,15 +665,27 @@ class BytecodeCache(InstallCase):
                       % (os.path.dirname(self.pyc), inst.WHY_NO_CACHE), buf.getvalue())
         stale = self.header(self.target)[:12] + ((os.path.getsize(self.target) + 1) & 0xFFFFFFFF).to_bytes(4, "little")
         self.plant(stale + marshal.dumps(compile("pass", self.target, "exec")))
+        name, cache_dir = os.path.basename(self.pyc), os.path.dirname(self.pyc)
         note = inst.cache_note(self.target, after_run=True, tag=sys.implementation.cache_tag)
-        self.assertTrue(note.startswith("%s (훅 파일과 다름 — 실행 점검 뒤에도 맞지 않습니다." % os.path.basename(self.pyc)), note)
+        self.assertEqual(note, "%s (훅 파일과 다름 — 실행 점검 뒤에도 맞지 않습니다. 설치하는 동안 실행된 다른 훅 호출이 남긴 것이면 다음 호출 때 "
+                               "다시 만들어집니다. 그 뒤에도 --status 에 '훅 파일과 다름'으로 나오면 %s)" % (name, inst.WHY_NO_CACHE))
         self.assertNotIn(inst.CACHE_STATES["stale"], note)                         # the self-test was the run that did not rebuild it
-        self.assertIn(inst.WHY_NO_CACHE, note)
-        self.assertEqual(inst.cache_note(self.target), "%s (훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(%s))"
-                         % (os.path.basename(self.pyc), REBUILT_IF))                # --status: another run may still rebuild it
-        shutil.rmtree(os.path.dirname(self.pyc))
-        self.assertEqual(inst.cache_note(self.target), "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)"
-                         % (os.path.dirname(self.pyc), inst.WHY_NO_CACHE))
+        stale_label = "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(%s)" % REBUILT_IF
+        self.assertEqual(inst.cache_note(self.target), "%s (%s)" % (name, stale_label))   # --status: another run may still rebuild it
+        # --status names every cache there: another version's, and one for optimised runs (-O), which the registered
+        # command never reads, writes or rebuilds, so it gets no state and no promise
+        other = os.path.join(cache_dir, "ctx_index.cpython-30.pyc")
+        with open(other, "wb") as f:
+            f.write(self.header(self.target) + b"x")
+        opt = os.path.join(cache_dir, "ctx_index.%s.opt-1.pyc" % sys.implementation.cache_tag)
+        shutil.copyfile(self.pyc, opt)                                              # as stale as the other one
+        self.assertEqual(inst.cache_note(self.target), "%s (훅 파일과 맞음), %s (최적화 실행(-O)용 캐시 — 등록된 명령은 이 파일을 읽거나 "
+                         "쓰지 않습니다), %s (%s)" % (os.path.basename(other), os.path.basename(opt), name, stale_label))
+        shutil.rmtree(cache_dir)
+        missing = "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)" % (cache_dir, inst.WHY_NO_CACHE)
+        self.assertEqual(inst.cache_note(self.target), missing)
+        os.makedirs(cache_dir)                                                      # empty, as a refresh can leave it: still a folder
+        self.assertEqual(inst.cache_note(self.target), missing)
 
     def test_i_status_shows_a_cache_line_only_for_hook_files_the_current_launcher_starts(self):
         self.install()
