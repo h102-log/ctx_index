@@ -6,8 +6,10 @@ Every test works on a settings file inside a temporary directory; the real
 ~/.claude/settings.json is never opened (support.py also points HOME at a throwaway directory).
 """
 import ast
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 import marshal
 import os
@@ -283,9 +285,13 @@ class Install(InstallCase):
         self.assertIn("disableAllHooks", cp.text)
 
     def test_i_in_place_and_custom_hook_directory(self):
-        cp = self.cli("--in-place")
+        src = os.path.join(self.root, "repo", "hooks", "ctx_index.py")   # a copy: the self-test leaves a cache next to it
+        os.makedirs(os.path.dirname(src))
+        shutil.copyfile(S.HOOK, src)
+        cp = self.cli("--hook", src, "--in-place")
         self.assertEqual(cp.returncode, 0, cp.text)
-        self.assertEqual(set(h["args"][-1] for _e, _m, h in ours(self.load())), {S.HOOK})
+        self.assertEqual(set(h["args"][-1] for _e, _m, h in ours(self.load())), {src})
+        self.assertTrue(os.path.isfile(launcher_cache(src)))
         self.assertFalse(os.path.exists(os.path.join(self.cfg, "hooks")))
         custom = os.path.join(self.root, "other place", "훅 모음")
         cp = self.cli("--hook-dir", custom)
@@ -587,12 +593,66 @@ class BytecodeCache(InstallCase):
         cp = self.install("--hook", src)
         self.assertIn("복사합니다 (기존 복사본을 갱신)", cp.text)
         self.assertEqual(self.read(self.target), self.read(src))
+        # This line is what pins the refresh here: a copy dated ahead differs from the new one even without it.
+        # The same second, the case the refresh exists for, is the next test's.
         self.assertEqual(int(os.stat(self.target).st_mtime), later + 1)
         marker = marshal.dumps(compile("import sys\nsys.stdout.write('from-cache')\n", self.target, "exec"))
         self.plant(old_header + marker)
         self.assertEqual(inst.cache_state(self.pyc, self.target), "stale")
         self.assert_hook_ran(self.start(self.registered(), S.ups("갱신 뒤", sid="after-refresh")), "after-refresh")
         self.assertEqual(inst.cache_state(self.pyc, self.target), "ok")
+
+    def test_i_the_new_copy_gets_a_later_whole_second_than_the_one_it_replaces(self):
+        """move_past compares whole seconds, as CPython does: the same second must move in either sub-second order,
+        a copy already in a later second keeps its time, and where the time cannot be set nothing fails."""
+        f = os.path.join(self.root, "copy.py")
+        with open(f, "wb") as fh:
+            fh.write(b"x")
+        s = int(time.time()) + 5000                                                 # clear of the clock: nothing else moves it
+        cases = [(s + 0.2, s + 0.9, s + 1), (s + 0.9, s + 0.2, s + 1), (s - 7.5, s + 0.2, s + 1), (s + 3.5, s + 0.2, s + 3),
+                 (-100000.7, -100000.2, -99999)]                                    # int() truncates toward zero, as CPython's does
+        for own, replaced, second in cases:
+            with self.subTest(own=own, replaced=replaced):
+                try:
+                    os.utime(f, (own, own))
+                except (OSError, OverflowError, ValueError):
+                    self.skipTest("this file system does not take a modification time of %r" % own)
+                inst.move_past(f, replaced)
+                self.assertEqual(int(os.stat(f).st_mtime), second)
+        os.utime(f, (s + 0.2, s + 0.2))
+        with mock.patch.object(inst.os, "utime", side_effect=PermissionError(13, "in use")):
+            inst.move_past(f, s + 0.9)                                              # best effort: no error ...
+        self.assertEqual(int(os.stat(f).st_mtime), s)                               # ... and the file keeps its own time
+        later = time.time() + 5000.3
+        copy_path = os.path.join(self.root, "refresh", "ctx_index.py")
+        inst.replace_file(copy_path, b"y", later_than=later)                        # set before it takes the old one's place
+        self.assertEqual(int(os.stat(copy_path).st_mtime), int(later) + 1)
+        self.assertEqual((self.read(copy_path), os.listdir(os.path.dirname(copy_path))), (b"y", ["ctx_index.py"]))
+
+    def test_i_the_line_after_the_self_test_is_about_the_registered_interpreter(self):
+        """The registered interpreter can be another version than the one running the installer (--python): the line
+        after the self-test reads that one's cache, by the tag check_python reports for it."""
+        for out, expected in ((b"3.12.3\r\ncpython-399\r\n", ("3.12.3", "cpython-399")), (b"3.12.3\nNone\n", ("3.12.3", None))):
+            with self.subTest(out=out):
+                with mock.patch.object(inst.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, out, b"")):
+                    self.assertEqual(inst.check_python(sys.executable), expected)
+        buf = io.StringIO()
+        with mock.patch.object(inst, "check_python", return_value=("3.12.3", "cpython-399")), contextlib.redirect_stdout(buf):
+            rc = inst.main(["--settings", self.settings, "--hook", S.HOOK])         # the self-test itself is real
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertTrue(os.path.isfile(self.pyc))                                   # this interpreter's cache is there ...
+        self.assertIn("바이트코드 캐시: 없음 — 실행 점검 뒤에도 %s 에 만들어지지 않았습니다. %s."    # ... but not the registered one's
+                      % (os.path.dirname(self.pyc), inst.WHY_NO_CACHE), buf.getvalue())
+        stale = self.header(self.target)[:12] + ((os.path.getsize(self.target) + 1) & 0xFFFFFFFF).to_bytes(4, "little")
+        self.plant(stale + marshal.dumps(compile("pass", self.target, "exec")))
+        note = inst.cache_note(self.target, after_run=True, tag=sys.implementation.cache_tag)
+        self.assertTrue(note.startswith("%s (훅 파일과 다름 — 실행 점검 뒤에도 맞지 않습니다." % os.path.basename(self.pyc)), note)
+        self.assertNotIn(inst.CACHE_STATES["stale"], note)                         # the self-test was the run that did not rebuild it
+        self.assertIn(inst.WHY_NO_CACHE, note)
+        self.assertIn("(그곳에 쓸 수 있으면)", inst.cache_note(self.target))           # --status: another run may still rebuild it
+        shutil.rmtree(os.path.dirname(self.pyc))
+        self.assertEqual(inst.cache_note(self.target), "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)"
+                         % (os.path.dirname(self.pyc), inst.WHY_NO_CACHE))
 
     def test_i_status_shows_a_cache_line_only_for_hook_files_the_current_launcher_starts(self):
         self.install()

@@ -41,10 +41,12 @@ The bytecode cache
   its source file, writes it atomically and quietly skips writing where it cannot; anything else
   that goes wrong on that path makes the launcher compile the source, as the previous launcher did
   on every call. Under -I, PYTHONDONTWRITEBYTECODE and PYTHONPYCACHEPREFIX are ignored, so the cache
-  is always in that place. A change that keeps the size within the same second would go unnoticed,
-  so whenever the installer refreshes the copy it gives the new copy a modification time in a later
-  whole second than the copy it replaces - then no cache of an older copy can match it, not even one
-  that a hook call still compiling the old copy writes afterwards - and removes the old caches.
+  is in that place unless code the interpreter runs at start-up (a sitecustomize, an import line in
+  a .pth file) sets sys.dont_write_bytecode or sys.pycache_prefix. A change that keeps the size
+  within the same second would go unnoticed, so whenever the installer refreshes the copy it gives
+  the new copy a modification time in a later whole second than the copy it replaces, where the
+  file system lets it set the time - then no cache of an older copy can match it, not even one that
+  a hook call still compiling the old copy writes afterwards - and removes the old caches.
 
 Forms (--form)
   exec        "command" + "args", started without a shell (default; verified on Linux only)
@@ -76,8 +78,9 @@ DEFAULT_TIMEOUT = 15
 # bytecode in __pycache__ next to it; if anything on that path fails, it compiles the source the way the
 # previous launcher did. A missing file still ends with status 1. Single quotes only and no backslash,
 # newline or double quote: chr(10) builds the two-line try statement, and the code inside it refers to its
-# strings through n, r and x so that it has no quotes at all. The launcher thus survives Windows
-# command-line quoting, the bash form's quote swap and PowerShell's quote doubling unchanged.
+# strings through n, r and x so that it has no quotes at all. That is meant to let Windows command-line
+# quoting, the bash form's quote swap and PowerShell's quote doubling pass it unchanged (the bash form is run
+# on Linux and the PowerShell spelling is checked as a string; neither has been run on Windows).
 LAUNCHER = ("import sys;p=sys.argv[1];n,r,x='__main__','rb','exec';"
             "exec(chr(10).join(('try:from importlib.machinery import SourceFileLoader as L;c=L(n,p).get_code(n)',"
             "'except Exception:c=compile(open(p,r).read(),p,x)')));"
@@ -232,15 +235,22 @@ def cache_state(pyc, hook):
 
 
 CACHE_STATES = {"ok": "훅 파일과 맞음",
-                "stale": "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다",
+                "stale": "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(그곳에 쓸 수 있으면)",
                 "damaged": "손상됨 — 지우면 다음 실행 때 다시 만듭니다(그때까지 호출마다 컴파일)",
                 "unknown": "형식을 확인할 수 없음"}
+# Why the registered interpreter left no up-to-date cache next to the hook although it ran there. Code it runs at
+# start-up can turn the cache off or move it (sys.dont_write_bytecode, sys.pycache_prefix) even under -I.
+WHY_NO_CACHE = ("그곳에 쓸 수 없거나, 등록한 Python의 시작 설정(sitecustomize · .pth)이 바이트코드 캐시를 끄거나 다른 곳에 두게 한 "
+                "것으로 보입니다. 훅은 그대로 동작하지만, 캐시를 다른 곳에 두는 경우가 아니면 호출마다 컴파일합니다")
 
 
 def cache_note(hook, after_run=False, tag=None):
     """One line about the bytecode cache of a hook file. Right after the self-test (after_run; tag: the cache tag
     of the registered interpreter, None if it keeps none): about that interpreter's cache only, so that a cache
-    another version left there is not taken for it. For --status: about every cache there."""
+    another version left there is not taken for it. That interpreter has just run the hook, so a cache of it that
+    is still missing will not appear on the next call either, and one that is still stale was either written
+    late by a hook call racing the refresh (the next call rebuilds it) or is not rewritten at all. For --status:
+    about every cache there."""
     where = os.path.join(os.path.dirname(hook), "__pycache__")
     found = [p for p in cache_files(hook) if p.lower().endswith(".pyc")]
     if after_run:
@@ -249,21 +259,26 @@ def cache_note(hook, after_run=False, tag=None):
         name = ("%s.%s.pyc" % (os.path.splitext(os.path.basename(hook))[0], tag)).lower()
         found = [p for p in found if os.path.basename(p).lower() == name]
         if not found:
-            return ("없음 — 실행 점검 뒤에도 %s 에 만들어지지 않았습니다(쓸 수 없는 위치로 보입니다). "
-                    "훅은 그대로 동작하지만 호출마다 컴파일합니다." % where)
-    elif not found:
+            return "없음 — 실행 점검 뒤에도 %s 에 만들어지지 않았습니다. %s." % (where, WHY_NO_CACHE)
+        state = cache_state(found[0], hook)
+        if state == "stale":                      # a hook call racing the refresh, or nothing rewrites it at all
+            return ("%s (훅 파일과 다름 — 실행 점검 뒤에도 맞지 않습니다. 설치하는 동안 실행된 다른 훅 호출이 남긴 것이면 "
+                    "다음 호출 때 다시 만들어집니다. 그 뒤에도 --status 에 '훅 파일과 다름'으로 나오면 %s)"
+                    % (os.path.basename(found[0]), WHY_NO_CACHE))
+        return "%s (%s)" % (os.path.basename(found[0]), CACHE_STATES[state])
+    if not found:
         if os.path.exists(where) and not os.path.isdir(where):
             return "없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다. 훅은 그대로 동작하지만 호출마다 컴파일합니다." % where
-        return ("없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 그곳에 쓸 수 없는 것이고, "
-                "훅은 호출마다 컴파일합니다)" % where)
+        return "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)" % (where, WHY_NO_CACHE)
     return ", ".join("%s (%s)" % (os.path.basename(p), CACHE_STATES[cache_state(p, hook)]) for p in found)
 
 
 def clear_cache(hook):
     """Remove this hook file's bytecode caches and leftovers (see cache_files); returns how many went. A file
     that another process holds open right now (Windows) stays. It is not taken for the refreshed copy, because
-    install() gives that copy a modification time in a later whole second (replace_file's later_than), and
-    CPython uses a cache only while the source's modification time in whole seconds and size match it."""
+    install() gives that copy a modification time in a later whole second (replace_file's later_than) where the
+    file system lets it set the time, and CPython uses a cache only while the source's modification time in
+    whole seconds and size match it."""
     removed = 0
     for p in cache_files(hook):
         try:

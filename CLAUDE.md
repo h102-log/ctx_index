@@ -21,7 +21,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 빌드 · 린터 · 패키지 의존성이 없습니다(Python 표준 라이브러리만 사용). 테스트는 `unittest`입니다.
 
 ```bash
-python3 -m unittest discover -s tests                 # 전체 300개, 약 1분 30초
+python3 -m unittest discover -s tests                 # 전체 302개, 약 1분 30초
 python3 -m unittest discover -s tests -k Folding      # 이름으로 고르기(클래스나 메서드 이름의 일부)
 python3 -m unittest tests.test_ctx_index.Folding.test_a7_header_lines   # 테스트 하나
 python3.12 -m unittest discover -s tests              # 대상 버전인 3.12로도 돌립니다
