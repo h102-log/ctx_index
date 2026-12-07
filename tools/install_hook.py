@@ -206,10 +206,11 @@ def cache_files(hook):
 
 def cache_state(pyc, hook):
     """What CPython makes of this cache for the hook file as it is now. "ok": it is used. "stale": its header
-    names another modification time (whole seconds) or size, or another bytecode version: it is rebuilt on
-    the next call. "damaged": the header matches but the rest cannot be loaded, so the launcher compiles the
-    source on every call until the file is removed (only checked for a cache of the interpreter running
-    this). "unknown": unreadable, or a hash-based header."""
+    names another modification time (whole seconds) or size, or another bytecode version: the next call of
+    that version compiles the source and writes the cache again where it can (see REBUILT_IF). "damaged": the header
+    matches but the rest cannot be loaded, so the launcher compiles the source on every call until the file
+    is removed (only checked for a cache of the interpreter running this). "unknown": unreadable, or a
+    hash-based header."""
     try:
         with open(pyc, "rb") as f:
             data = f.read()
@@ -234,12 +235,15 @@ def cache_state(pyc, hook):
     return "ok"
 
 
+# A Python writes the cache next to the hook only where it can write there and where code it runs at start-up has not
+# turned the cache off or moved it (sys.dont_write_bytecode, sys.pycache_prefix), which -I does not prevent. Every line
+# that says a cache will be written again says so on that condition.
+REBUILT_IF = "그곳에 쓸 수 있고, 그 Python의 시작 설정(sitecustomize · .pth)이 캐시를 끄거나 다른 곳에 두게 하지 않았으면"
 CACHE_STATES = {"ok": "훅 파일과 맞음",
-                "stale": "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(그곳에 쓸 수 있으면)",
-                "damaged": "손상됨 — 지우면 다음 실행 때 다시 만듭니다(그때까지 호출마다 컴파일)",
+                "stale": "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(%s)" % REBUILT_IF,
+                "damaged": "손상됨 — 이 파일을 읽는 Python은 호출마다 컴파일합니다. 지우면 다음 실행 때 다시 만듭니다(%s)" % REBUILT_IF,
                 "unknown": "형식을 확인할 수 없음"}
-# Why the registered interpreter left no up-to-date cache next to the hook although it ran there. Code it runs at
-# start-up can turn the cache off or move it (sys.dont_write_bytecode, sys.pycache_prefix) even under -I.
+# Why the registered interpreter left no up-to-date cache next to the hook although it ran there.
 WHY_NO_CACHE = ("그곳에 쓸 수 없거나, 등록한 Python의 시작 설정(sitecustomize · .pth)이 바이트코드 캐시를 끄거나 다른 곳에 두게 한 "
                 "것으로 보입니다. 훅은 그대로 동작하지만, 캐시를 다른 곳에 두는 경우가 아니면 호출마다 컴파일합니다")
 
@@ -268,7 +272,8 @@ def cache_note(hook, after_run=False, tag=None):
         return "%s (%s)" % (os.path.basename(found[0]), CACHE_STATES[state])
     if not found:
         if os.path.exists(where) and not os.path.isdir(where):
-            return "없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다. 훅은 그대로 동작하지만 호출마다 컴파일합니다." % where
+            return ("없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다. 훅은 그대로 동작하지만, 훅을 실행하는 Python의 시작 설정"
+                    "(sitecustomize · .pth)이 캐시를 다른 곳에 두게 한 경우가 아니면 호출마다 컴파일합니다." % where)
         return "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)" % (where, WHY_NO_CACHE)
     return ", ".join("%s (%s)" % (os.path.basename(p), CACHE_STATES[cache_state(p, hook)]) for p in found)
 

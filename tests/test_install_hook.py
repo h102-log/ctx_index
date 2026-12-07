@@ -29,6 +29,8 @@ import support as S  # noqa: E402
 inst = S.load_module("install_hook", os.path.join(S.TOOLS, "install_hook.py"))
 SCRIPT = os.path.join(S.TOOLS, "install_hook.py")
 EVENTS = ["UserPromptSubmit", "Stop", "SessionStart"]
+# The condition on which the cache lines say a cache will be written again (as text here, not read from the installer).
+REBUILT_IF = "그곳에 쓸 수 있고, 그 Python의 시작 설정(sitecustomize · .pth)이 캐시를 끄거나 다른 곳에 두게 하지 않았으면"
 
 USER_SETTINGS = {
     "model": "opus",
@@ -512,14 +514,18 @@ class BytecodeCache(InstallCase):
                 self.assert_hook_ran(self.start(self.registered(), S.ups("캐시 " + name, sid="cache-" + name)), "cache-" + name)
                 self.assertEqual(inst.cache_state(self.pyc, self.target), after)
         self.plant(head + b"\xff")
-        self.assertIn("(손상됨", self.cli("--status").text)
+        damaged = "%s (손상됨 — 이 파일을 읽는 Python은 호출마다 컴파일합니다. 지우면 다음 실행 때 다시 만듭니다(%s))" % (
+            os.path.basename(self.pyc), REBUILT_IF)
+        self.assertIn("바이트코드 캐시: " + damaged, self.cli("--status").text)
+        self.assertEqual(inst.cache_note(self.target, after_run=True, tag=sys.implementation.cache_tag), damaged)
         shutil.rmtree(os.path.dirname(self.pyc))
         with open(os.path.dirname(self.pyc), "wb"):                                 # a file where __pycache__ belongs
             pass
         self.assert_hook_ran(self.start(self.registered(), S.ups("캐시 자리에 파일", sid="cache-blocked")), "cache-blocked")
         self.assertTrue(os.path.isfile(os.path.dirname(self.pyc)))
-        self.assertIn("바이트코드 캐시: 없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다" % os.path.dirname(self.pyc),
-                      self.cli("--status").text)
+        self.assertIn("바이트코드 캐시: 없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다. 훅은 그대로 동작하지만, 훅을 실행하는 "
+                      "Python의 시작 설정(sitecustomize · .pth)이 캐시를 다른 곳에 두게 한 경우가 아니면 호출마다 컴파일합니다."
+                      % os.path.dirname(self.pyc), self.cli("--status").text)
         cp = self.install()                                                         # still installs; says why there is no cache
         self.assertIn("바이트코드 캐시: 없음 — 실행 점검 뒤에도", cp.text)
 
@@ -625,7 +631,17 @@ class BytecodeCache(InstallCase):
         self.assertEqual(int(os.stat(f).st_mtime), s)                               # ... and the file keeps its own time
         later = time.time() + 5000.3
         copy_path = os.path.join(self.root, "refresh", "ctx_index.py")
-        inst.replace_file(copy_path, b"y", later_than=later)                        # set before it takes the old one's place
+        os.makedirs(os.path.dirname(copy_path))
+        with open(copy_path, "wb") as fh:
+            fh.write(b"x")                                                          # the copy being replaced
+        seen, real_replace = [], os.replace
+
+        def spy(src, dst):
+            seen.append(int(os.stat(src).st_mtime))                                 # the time it has when it takes the old one's place
+            return real_replace(src, dst)
+        with mock.patch.object(inst.os, "replace", side_effect=spy):
+            inst.replace_file(copy_path, b"y", later_than=later)
+        self.assertEqual(seen, [int(later) + 1])                                    # set before, not after: no call sees it earlier
         self.assertEqual(int(os.stat(copy_path).st_mtime), int(later) + 1)
         self.assertEqual((self.read(copy_path), os.listdir(os.path.dirname(copy_path))), (b"y", ["ctx_index.py"]))
 
@@ -649,7 +665,8 @@ class BytecodeCache(InstallCase):
         self.assertTrue(note.startswith("%s (훅 파일과 다름 — 실행 점검 뒤에도 맞지 않습니다." % os.path.basename(self.pyc)), note)
         self.assertNotIn(inst.CACHE_STATES["stale"], note)                         # the self-test was the run that did not rebuild it
         self.assertIn(inst.WHY_NO_CACHE, note)
-        self.assertIn("(그곳에 쓸 수 있으면)", inst.cache_note(self.target))           # --status: another run may still rebuild it
+        self.assertEqual(inst.cache_note(self.target), "%s (훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(%s))"
+                         % (os.path.basename(self.pyc), REBUILT_IF))                # --status: another run may still rebuild it
         shutil.rmtree(os.path.dirname(self.pyc))
         self.assertEqual(inst.cache_note(self.target), "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)"
                          % (os.path.dirname(self.pyc), inst.WHY_NO_CACHE))
