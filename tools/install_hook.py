@@ -17,7 +17,9 @@ What it does
   * Before the first change it copies settings.json to settings.json.bak-<timestamp>.
   * Before settings.json is changed it runs the command once against a throwaway directory, the way
     Claude Code would start it, and checks that a turn file with non-ASCII text appears. If that
-    fails, nothing is registered.
+    fails, nothing is registered. That run also leaves the bytecode cache (below) in place.
+  * --status also shows the bytecode cache next to the installed hook and points out a registration
+    that still uses the launcher of an earlier version of this installer.
 
 How the interpreter is addressed
   The command is the absolute path of the Python that runs this installer (override: --python). A
@@ -31,6 +33,21 @@ Why the command is "python -I -c <launcher> <hook>" rather than "python <hook>"
   error (status 1): the prompt goes through and the CLI shows a hook error. -I keeps the working
   directory and PYTHON* variables from shadowing standard library modules.
 
+The bytecode cache
+  The launcher loads the hook through importlib's SourceFileLoader, so CPython keeps the compiled
+  hook in __pycache__ next to the file (ctx_index.<interpreter tag>.pyc) and reuses it while the
+  file's modification time (whole seconds) and size stay the same: well under a millisecond per call
+  instead of compiling the hook's source (12-16 ms for 65 KB). CPython never runs a cache without
+  its source file, writes it atomically and quietly skips writing where it cannot; anything else
+  that goes wrong on that path makes the launcher compile the source, as the previous launcher did
+  on every call. Under -I, PYTHONDONTWRITEBYTECODE and PYTHONPYCACHEPREFIX are ignored, so the cache
+  is in that place unless code the interpreter runs at start-up (a sitecustomize, an import line in
+  a .pth file) sets sys.dont_write_bytecode or sys.pycache_prefix. A change that keeps the size
+  within the same second would go unnoticed, so whenever the installer refreshes the copy it gives
+  the new copy a modification time in a later whole second than the copy it replaces, where the
+  file system lets it set the time - then no cache of an older copy can match it, not even one that
+  a hook call still compiling the old copy writes afterwards - and removes the old caches.
+
 Forms (--form)
   exec        "command" + "args", started without a shell (default; verified on Linux only)
   bash        one command line with "shell": "bash" (Git Bash on Windows)
@@ -41,7 +58,9 @@ Standard library only.
 """
 import argparse
 import datetime
+import importlib.util
 import json
+import marshal
 import os
 import re
 import shutil
@@ -49,13 +68,28 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 HOOK_NAME = "ctx_index.py"
 EVENTS = (("UserPromptSubmit", None), ("Stop", None), ("SessionStart", "compact"))
 DEFAULT_TIMEOUT = 15
-# Runs the hook file given as the first argument as __main__. Single quotes only and no backslash,
-# so that it survives Windows command-line quoting unchanged.
-LAUNCHER = "import sys;p=sys.argv[1];exec(compile(open(p,'rb').read(),p,'exec'),{'__name__':'__main__','__file__':p})"
+# Runs the hook file given as the first argument as __main__, with only __name__ and __file__ as its
+# globals (as before). It loads the file through importlib's SourceFileLoader, so that CPython caches the
+# bytecode in __pycache__ next to it; if anything on that path fails, it compiles the source the way the
+# previous launcher did. A missing file still ends with status 1. Single quotes only and no backslash,
+# newline or double quote: chr(10) builds the two-line try statement, and the code inside it refers to its
+# strings through n, r and x so that it has no quotes at all. That is meant to let Windows command-line
+# quoting, the bash form's quote swap and PowerShell's quote doubling pass it unchanged (the bash form is run
+# on Linux and the PowerShell spelling is checked as a string; neither has been run on Windows).
+LAUNCHER = ("import sys;p=sys.argv[1];n,r,x='__main__','rb','exec';"
+            "exec(chr(10).join(('try:from importlib.machinery import SourceFileLoader as L;c=L(n,p).get_code(n)',"
+            "'except Exception:c=compile(open(p,r).read(),p,x)')));"
+            "exec(c,{'__name__':n,'__file__':p})")
+# Launchers written by earlier versions of this installer; they compile the hook on every call. A new install
+# replaces such a registration like any other that differs, and --status points it out.
+LEGACY_LAUNCHERS = (
+    "import sys;p=sys.argv[1];exec(compile(open(p,'rb').read(),p,'exec'),{'__name__':'__main__','__file__':p})",
+)
 POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]   # as the CLI starts it
 
 
@@ -125,10 +159,144 @@ def hook_paths(h):
     return [t.strip("\"'") for t in cmd.split() if t.strip("\"'").lower().endswith(HOOK_NAME)]
 
 
+def launcher_spellings(launcher):
+    """A launcher as it appears in each form: as an argument, in the bash form (quotes swapped) and in the
+    PowerShell form (quotes doubled)."""
+    return (launcher, launcher.replace("'", '"'), launcher.replace("'", "''"))
+
+
+def launcher_of(h):
+    """Which launcher of this installer a registration starts the hook with: "current", "legacy" or None."""
+    for kind, launchers in (("current", (LAUNCHER,)), ("legacy", LEGACY_LAUNCHERS)):
+        spellings = [s for launcher in launchers for s in launcher_spellings(launcher)]
+        if isinstance(h.get("args"), list):
+            if any(isinstance(a, str) and a in spellings for a in h["args"]):
+                return kind
+        elif isinstance(h.get("command"), str) and any(s in h["command"] for s in spellings):
+            return kind
+    return None
+
+
 def describe(h):
+    labels = [(s, "<launcher>") for s in launcher_spellings(LAUNCHER)]
+    labels += [(s, "<launcher(이전 형식)>") for launcher in LEGACY_LAUNCHERS for s in launcher_spellings(launcher)]
     if isinstance(h.get("args"), list):
-        return "%s %s" % (h.get("command"), " ".join(str(a) if a != LAUNCHER else "<launcher>" for a in h["args"]))
-    return str(h.get("command")).replace(LAUNCHER, "<launcher>").replace(LAUNCHER.replace("'", '"'), "<launcher>")
+        names = dict(labels)
+        return "%s %s" % (h.get("command"), " ".join(names.get(a, a) if isinstance(a, str) else str(a) for a in h["args"]))
+    text = str(h.get("command"))
+    for spelling, label in labels:
+        text = text.replace(spelling, label)
+    return text
+
+
+# ----------------------------------------------------------------------------- the bytecode cache
+def cache_files(hook):
+    """Sorted paths of the bytecode caches CPython keeps for this hook file in __pycache__ next to it (every
+    interpreter version and optimisation level) and of leftovers of interrupted cache writes
+    (<name>.pyc.<number>). [] when there is no such directory."""
+    d = os.path.join(os.path.dirname(hook), "__pycache__")
+    stem = os.path.splitext(os.path.basename(hook))[0]
+    pattern = re.compile(r"^%s\.[^.]+(?:\.opt-\d+)?\.pyc(?:\.\d+)?$" % re.escape(stem), re.I)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    return sorted(os.path.join(d, n) for n in names if pattern.match(n))
+
+
+def cache_state(pyc, hook):
+    """What CPython makes of this cache for the hook file as it is now. "ok": it is used. "stale": its header
+    names another modification time (whole seconds) or size, or another bytecode version: the next call of
+    that version compiles the source and writes the cache again where it can (see REBUILT_IF). "damaged": the header
+    matches but the rest cannot be loaded, so the launcher compiles the source on every call until the file
+    is removed (only checked for a cache of the interpreter running this). "unknown": unreadable, or a
+    hash-based header."""
+    try:
+        with open(pyc, "rb") as f:
+            data = f.read()
+        st = os.stat(hook)
+    except OSError:
+        return "unknown"
+    stem = os.path.splitext(os.path.basename(hook))[0]
+    own = os.path.basename(pyc)[len(stem) + 1:].split(".")[0] == sys.implementation.cache_tag
+    if len(data) < 16 or (own and data[:4] != importlib.util.MAGIC_NUMBER):
+        return "stale"
+    if data[4:8] != b"\0\0\0\0":
+        return "unknown"
+    if (data[8:12] != (int(st.st_mtime) & 0xFFFFFFFF).to_bytes(4, "little")
+            or data[12:16] != (st.st_size & 0xFFFFFFFF).to_bytes(4, "little")):
+        return "stale"
+    if own:
+        try:
+            if not isinstance(marshal.loads(data[16:]), types.CodeType):
+                return "damaged"
+        except Exception:
+            return "damaged"
+    return "ok"
+
+
+# A Python writes the cache next to the hook only where it can write there and where code it runs at start-up has not
+# turned the cache off or moved it (sys.dont_write_bytecode, sys.pycache_prefix), which -I does not prevent. Every line
+# that says a cache will be written again says so on that condition.
+REBUILT_IF = "그곳에 쓸 수 있고, 그 Python의 시작 설정(sitecustomize · .pth)이 캐시를 끄거나 다른 곳에 두게 하지 않았으면"
+CACHE_STATES = {"ok": "훅 파일과 맞음",
+                "stale": "훅 파일과 다름 — 그 버전의 Python이 다음에 훅을 실행할 때 다시 만듭니다(%s)" % REBUILT_IF,
+                "damaged": "손상됨 — 이 파일을 읽는 Python은 호출마다 컴파일합니다. 지우면 다음 실행 때 다시 만듭니다(%s)" % REBUILT_IF,
+                "unknown": "형식을 확인할 수 없음"}
+# Why the registered interpreter left no up-to-date cache next to the hook although it ran there.
+WHY_NO_CACHE = ("그곳에 쓸 수 없거나, 등록한 Python의 시작 설정(sitecustomize · .pth)이 바이트코드 캐시를 끄거나 다른 곳에 두게 한 "
+                "것으로 보입니다. 훅은 그대로 동작하지만, 캐시를 다른 곳에 두는 경우가 아니면 호출마다 컴파일합니다")
+# A cache for optimised runs (python -O: <name>.<tag>.opt-N.pyc). The registered command runs without -O, and -I makes it
+# ignore PYTHONOPTIMIZE, so it never reads, writes or rebuilds one: --status names such a file without a state or a promise.
+OPT_CACHE = re.compile(r"\.opt-\d+\.pyc$", re.I)
+OPT_NOTE = "최적화 실행(-O)용 캐시 — 등록된 명령은 이 파일을 읽거나 쓰지 않습니다"
+
+
+def cache_note(hook, after_run=False, tag=None):
+    """One line about the bytecode cache of a hook file. Right after the self-test (after_run; tag: the cache tag
+    of the registered interpreter, None if it keeps none): about that interpreter's cache only, so that a cache
+    another version left there is not taken for it. That interpreter has just run the hook, so a cache of it that
+    is still missing will not appear on the next call either, and one that is still stale was either written
+    late by a hook call racing the refresh (the next call rebuilds it) or is not rewritten at all. For --status:
+    about every cache there (one for optimised runs only named, see OPT_NOTE)."""
+    where = os.path.join(os.path.dirname(hook), "__pycache__")
+    found = [p for p in cache_files(hook) if p.lower().endswith(".pyc")]
+    if after_run:
+        if not tag:
+            return "없음 — 등록한 Python은 바이트코드 캐시를 쓰지 않습니다. 훅은 그대로 동작하지만 호출마다 컴파일합니다."
+        name = ("%s.%s.pyc" % (os.path.splitext(os.path.basename(hook))[0], tag)).lower()
+        found = [p for p in found if os.path.basename(p).lower() == name]
+        if not found:
+            return "없음 — 실행 점검 뒤에도 %s 에 만들어지지 않았습니다. %s." % (where, WHY_NO_CACHE)
+        state = cache_state(found[0], hook)
+        if state == "stale":                      # a hook call racing the refresh, or nothing rewrites it at all
+            return ("%s (훅 파일과 다름 — 실행 점검 뒤에도 맞지 않습니다. 설치하는 동안 실행된 다른 훅 호출이 남긴 것이면 "
+                    "다음 호출 때 다시 만들어집니다. 그 뒤에도 --status 에 '훅 파일과 다름'으로 나오면 %s)"
+                    % (os.path.basename(found[0]), WHY_NO_CACHE))
+        return "%s (%s)" % (os.path.basename(found[0]), CACHE_STATES[state])
+    if not found:
+        if os.path.exists(where) and not os.path.isdir(where):
+            return ("없음 — %s 이(가) 폴더가 아니어서 만들 수 없습니다. 훅은 그대로 동작하지만, 훅을 실행하는 Python의 시작 설정"
+                    "(sitecustomize · .pth)이 캐시를 다른 곳에 두게 한 경우가 아니면 호출마다 컴파일합니다." % where)
+        return "없음 (등록된 명령이 실행되면 %s 에 만들어집니다. 실행된 뒤에도 없으면 %s)" % (where, WHY_NO_CACHE)
+    return ", ".join("%s (%s)" % (os.path.basename(p), OPT_NOTE if OPT_CACHE.search(p) else CACHE_STATES[cache_state(p, hook)])
+                     for p in found)
+
+
+def clear_cache(hook):
+    """Remove this hook file's bytecode caches and leftovers (see cache_files); returns how many went. A file
+    that another process holds open right now (Windows) stays. It is not taken for the refreshed copy, because
+    install() gives that copy a modification time in a later whole second (replace_file's later_than) where the
+    file system lets it set the time, and CPython uses a cache only while the source's modification time in
+    whole seconds and size match it."""
+    removed = 0
+    for p in cache_files(hook):
+        try:
+            os.remove(p)
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 # ----------------------------------------------------------------------------- settings.json
@@ -266,14 +434,29 @@ def serialize(settings, raw):
     return out.replace("\n", newline).encode("utf-8")
 
 
-def replace_file(path, data):
-    """Write atomically: a reader sees the old file or the new one, never a partial one."""
+def move_past(path, mtime):
+    """Give path a modification time in a later whole second than mtime (an st_mtime) unless it has one already.
+    Best effort: where the time cannot be set, the file keeps its own."""
+    try:
+        st = os.stat(path)
+        if int(st.st_mtime) <= int(mtime):
+            os.utime(path, (st.st_atime, int(mtime) + 1))
+    except (OSError, OverflowError, ValueError):
+        pass
+
+
+def replace_file(path, data, later_than=None):
+    """Write atomically: a reader sees the old file or the new one, never a partial one. With later_than (the
+    st_mtime of the file being replaced) the new file gets a modification time in a later whole second, set
+    before it takes the old one's place (see install)."""
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
     tmp = os.path.join(d, ".%s.tmp%d" % (os.path.basename(path), os.getpid()))
     with open(tmp, "wb") as f:
         f.write(data)
     try:
+        if later_than is not None:
+            move_past(tmp, later_than)
         for i in range(20):
             try:
                 os.replace(tmp, path)
@@ -317,19 +500,20 @@ def default_python():
 
 
 def check_python(python):
-    """The interpreter must start in isolated mode and be new enough."""
+    """The interpreter must start in isolated mode and be new enough. (version, its bytecode cache tag or None)."""
     try:
-        cp = subprocess.run([python, "-I", "-c", "import sys;print('%d.%d.%d'%sys.version_info[:3])"],
+        cp = subprocess.run([python, "-I", "-c", "import sys;print('%d.%d.%d'%sys.version_info[:3]);print(sys.implementation.cache_tag)"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
         raise InstallError("Python 인터프리터를 실행할 수 없습니다: %s (%s)" % (python, e))
-    version = cp.stdout.decode("ascii", "replace").strip()
+    out = cp.stdout.decode("ascii", "replace").split()
+    version = out[0] if out else ""
     parts = version.split(".")
     if cp.returncode != 0 or len(parts) != 3 or not all(p.isdigit() for p in parts):
-        raise InstallError("Python 인터프리터가 예상과 다르게 응답했습니다: %s (종료 코드 %s, 출력 %r)" % (python, cp.returncode, version[:80]))
+        raise InstallError("Python 인터프리터가 예상과 다르게 응답했습니다: %s (종료 코드 %s, 출력 %r)" % (python, cp.returncode, " ".join(out)[:80]))
     if (int(parts[0]), int(parts[1])) < (3, 8):
         raise InstallError("Python 3.8 이상이 필요합니다: %s 은(는) %s 입니다." % (python, version))
-    return version
+    return version, (out[1] if len(out) > 1 and out[1] != "None" else None)
 
 
 def find_bash():
@@ -434,15 +618,22 @@ def status(settings_path, source):
         say("등록되지 않은 이벤트: %s" % ", ".join(missing))
     if doubled:
         say("중복 등록된 이벤트: %s" % ", ".join(doubled))
-    paths = set()
+    paths = {}                                                   # hook file -> launchers of the registrations naming it
     for _e, _gi, _hi, _m, h in ours:
-        paths.update(hook_paths(h))
+        for p in hook_paths(h):
+            paths.setdefault(p, set()).add(launcher_of(h))
+    kinds = set(launcher_of(h) for _e, _gi, _hi, _m, h in ours)
     for p in sorted(paths):
         if not os.path.isfile(p):
             say("  경고: 등록된 훅 파일이 없습니다: %s" % p)
-        elif source and os.path.isfile(source):
+            continue
+        if source and os.path.isfile(source):
             same = same_file_content(p, source)
             say("  훅 파일: %s (버전 %s, 저장소의 훅과 %s)" % (p, hook_version(p), "같음" if same else "다름 — 설치를 다시 실행하면 갱신됩니다"))
+        if "current" in paths[p]:                                # only the current launcher keeps a cache
+            say("  바이트코드 캐시: %s" % cache_note(p))
+    if "legacy" in kinds:
+        say("  이전 형식의 실행기로 등록되어 있어 호출마다 훅을 컴파일합니다. 설치를 다시 실행하면 바이트코드 캐시를 쓰는 형식으로 바뀝니다.")
     if settings.get("disableAllHooks") is True:
         say('  경고: "disableAllHooks": true 가 설정되어 있어 훅이 실행되지 않습니다.')
     return 0 if not missing and not doubled else 1
@@ -463,7 +654,7 @@ def uninstall(settings_path, dry_run):
     say("백업: %s" % backup(settings_path, raw))
     replace_file(settings_path, data)
     say("제거했습니다: %s" % settings_path)
-    say("복사해 둔 훅 파일과 기록(~/.claude/ctx-index)은 그대로 둡니다. 필요 없으면 직접 지우세요.")
+    say("복사해 둔 훅 파일(옆의 __pycache__ 에 있는 바이트코드 캐시 포함)과 기록(~/.claude/ctx-index)은 그대로 둡니다. 필요 없으면 직접 지우세요.")
     return 0
 
 
@@ -480,7 +671,7 @@ def install(a):
         python, note = default_python()
     if not os.path.isfile(python):
         raise InstallError("Python 인터프리터를 찾을 수 없습니다: %s" % python)
-    version = check_python(python)
+    version, tag = check_python(python)
     settings, raw = read_settings(settings_path)
     if a.in_place:
         target = source
@@ -512,14 +703,24 @@ def install(a):
         say("--dry-run: 파일을 바꾸지 않았습니다.")
         return 0
     if copy_needed:
+        # CPython takes a cache for its source while the modification time (whole seconds) and size match. A copy in
+        # a later second than the one it replaces matches no cache of an older copy: not one that clear_cache cannot
+        # remove, nor one that a hook call still compiling the old copy writes after clear_cache.
+        try:
+            replaced = os.stat(target).st_mtime
+        except OSError:
+            replaced = None
         with open(source, "rb") as f:
-            replace_file(target, f.read())
+            replace_file(target, f.read(), later_than=replaced)
+        clear_cache(target)
     if not a.no_selftest:                                        # before settings.json is touched
         ok, detail = self_test(entry, a.form)
         if ok is None:
             say("실행 점검: 건너뜀 — " + detail)
         elif ok:
             say("실행 점검: 통과 — " + detail)
+            if launcher_of(entry) == "current":
+                say("바이트코드 캐시: " + cache_note(target, after_run=True, tag=tag))
         else:
             say("실행 점검: 실패 — " + detail)
             say("  이 형식의 명령이 이 컴퓨터에서 동작하지 않아 설정 파일은 바꾸지 않았습니다.")

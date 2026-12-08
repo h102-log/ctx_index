@@ -14,6 +14,8 @@ Layout (each class names the part of docs/phase3-report.md section 0 it covers):
   Utf8AndFallbacks     required item 4 (UTF-8, fallbacks)
   Robustness           completion criterion a (always exit 0, errors.jsonl)
   EventLog             A6 (events.jsonl diagnostics)
+  AgentCompaction      phase 5 P1: a compacted subagent is pointed at its first instruction
+  Latency              phase 5: per-phase timings of calls slower than SLOW_MS
   Recovery             meta.json rebuild / reconcile from turn files
   PrototypeParity      final hook == lab prototype where the behaviour was meant to stay
 
@@ -24,10 +26,13 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # make `support` importable however the tests are started
 import support as S  # noqa: E402
@@ -408,6 +413,14 @@ class Principles(HookCase):
         self.assertEqual(S.hashlib.sha256(ci.HEADER.encode("utf-8")).hexdigest(),
                          "1f696b92cae7316f0c4be9d42bb0d9c85967939f0ca9baeb2676f2f811d9c7e9")
 
+    def test_p1_agent_header_is_the_fixed_sentence_of_phase5(self):
+        with open(os.path.join(S.REPO, "docs", "phase5-report.md"), "rb") as f:
+            report = f.read().decode("utf-8")
+        self.assertIn('**에이전트 고정 문구**: "%s"' % ci.AGENT_HEADER, report)
+        self.assertEqual(S.hashlib.sha256(ci.AGENT_HEADER.encode("utf-8")).hexdigest(),
+                         "6950e3fec3ec4de85e41085f47c1bc91d6f61fee9b700023937052cc399569d4")
+        self.assertNotEqual(ci.AGENT_HEADER, ci.HEADER)
+
     def test_p1_output_carries_nothing_but_additional_context(self):
         self.script()
         obj = json.loads(self.sb.feed(session_start()))
@@ -444,6 +457,20 @@ class Principles(HookCase):
         finally:
             ci.on_prompt, ci.on_stop = saved
 
+    def test_p2_subagent_input_can_print_only_at_its_own_compaction(self):
+        """Structural guard for phase 5: the agent handler is reached by SessionStart(compact) alone."""
+        saved = ci.on_agent_compact
+        ci.on_agent_compact = lambda p, info: "LEAK"
+        try:
+            for payload in (ups("x", agent_id=S.AID), stop("y", agent_id=S.AID), stop(None, agent_id=S.AID),
+                            session_start("resume", agent_id=S.AID), session_start("startup", agent_id=S.AID),
+                            session_start("COMPACT", agent_id=S.AID), session_start(NOTHING, agent_id=S.AID),
+                            {"hook_event_name": "SubagentStop", "session_id": SID, "agent_id": S.AID}):
+                self.assertIsNone(ci.handle(payload), payload)
+            self.assertEqual(ci.handle(S.agent_compact("")), "LEAK")
+        finally:
+            ci.on_agent_compact = saved
+
     # -- 3: the forbidden expression appears nowhere
     def test_p3_forbidden_expression_is_absent_from_the_repository(self):
         word = forbidden_word().encode("utf-8")
@@ -462,8 +489,15 @@ class Principles(HookCase):
         text = context_of(self.sb.feed(session_start()))
         self.assertNotIn(forbidden_word(), text)
         for const in (ci.HEADER, ci.NO_ANSWER, ci.IN_FLIGHT, ci.NO_REQUEST, ci.EMPTY_REQUEST, ci.NO_TEXT, ci.TASK_NOTE,
-                      ci.SEC_REQUEST, ci.SEC_REQUEST_RECOVERED, ci.SEC_REQUEST_EXTRA, ci.SEC_ANSWER, ci.SEC_ANSWER_MORE):
+                      ci.SEC_REQUEST, ci.SEC_REQUEST_RECOVERED, ci.SEC_REQUEST_EXTRA, ci.SEC_ANSWER, ci.SEC_ANSWER_MORE,
+                      ci.AGENT_HEADER):
             self.assertNotIn(forbidden_word(), const)
+        main_tp = os.path.join(self.sb.root, "proj", SID + ".jsonl")
+        os.makedirs(os.path.dirname(main_tp))
+        S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("에이전트 지시 " * 30))
+        text = context_of(self.sb.feed(S.agent_compact(main_tp)))
+        self.assertTrue(text.startswith(ci.AGENT_HEADER + "\n"))
+        self.assertNotIn(forbidden_word(), text)
 
     # -- 4: the path is fixed by the session id (no branch name, no cwd)
     def test_p4_directory_is_base_plus_session_id_whatever_the_cwd(self):
@@ -757,7 +791,11 @@ class StateSync(HookCase):
         self.assertEqual([(t["n"], t["kind"]) for t in self.sb.turns(SID)], [(1, "orphan")])
 
     def test_s2_input_with_agent_id_is_neither_recorded_nor_injected(self):
+        """Required item 2 as amended in phase 5: a subagent's prompts, answers and session starts are
+        not recorded. Only its own compaction may print, and only when its transcript holds its first
+        instruction (AgentCompaction); here there is none, so nothing at all happens."""
         for payload in (ups("서브에이전트 프롬프트", agent_id="agent-1"), stop("서브에이전트 답변", agent_id="agent-1"),
+                        session_start("resume", agent_id="agent-1"), session_start("startup", agent_id="agent-1"),
                         session_start(agent_id="agent-1")):
             cp = self.sb.run(payload)
             self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"", b""))
@@ -1527,7 +1565,12 @@ class Robustness(HookCase):
 
     def test_a_wrong_types_everywhere(self):
         values = [None, True, 0, -1, 3.5, "", "x", [], [1, "a", None], {}, {"k": [1, {"z": None}]}, "가" * 10000]
-        events = (ups("타입 오류 시험", "p1"), stop("타입 오류 답변입니다.", "p1"), session_start(pid="p1"))
+        main_tp = os.path.join(self.sb.root, "proj", SID + ".jsonl")
+        os.makedirs(os.path.dirname(main_tp))
+        S.write_transcript(main_tp, [S.tx_user("메인 질문", "p1")])
+        S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("타입 오류 시험의 에이전트 지시"))
+        events = (ups("타입 오류 시험", "p1"), stop("타입 오류 답변입니다.", "p1"), session_start(pid="p1"),
+                  S.agent_compact(main_tp))
         n = 0
         for base in events:
             for key in list(base) + ["agent_id", "unexpected_new_field"]:
@@ -1542,11 +1585,21 @@ class Robustness(HookCase):
                     n += 1
                     self.assertEqual(cp.returncode, 0, (key, value, cp.stderr))
                     self.assertEqual(cp.stderr, b"", (key, value))
-                    if base["hook_event_name"] != "SessionStart" or payload.get("source") != "compact" or payload.get("agent_id"):
+                    if base["hook_event_name"] != "SessionStart" or payload.get("source") != "compact":
                         self.assertEqual(cp.stdout, b"", (key, value))
                     elif cp.stdout:
-                        self.assertLessEqual(ci.ulen(context_of(cp.stdout)), LIMIT)
-        self.assertGreater(n, 250)
+                        text = context_of(cp.stdout)
+                        self.assertLessEqual(ci.ulen(text), LIMIT)
+                        if payload.get("agent_id"):            # only a valid id gets a pointer: to the file made from its transcript
+                            head, line = text.split("\n")      # (later payloads reuse that file, whatever their transcript_path)
+                            self.assertEqual((payload["agent_id"], head), (S.AID, ci.AGENT_HEADER), key)
+                            m = re.match(r"^파일: (.+) \((\d+\.\d(?:KB|MB))\)(?: \| (.+))?$", line)
+                            with open(m.group(1), "rb") as f:
+                                self.assertEqual(ci.agent_sections(f.read(), S.AID),
+                                                 ["타입 오류 시험의 에이전트 지시".encode("utf-8")], key)
+                        else:
+                            self.assertTrue(text.startswith(ci.HEADER), (key, value))
+        self.assertGreater(n, 350)
         self.assertEqual([e for e in self.sb.all_errors() if e["where"] == "main"], [])     # handled, not crashed
 
     def test_a_fuzzed_real_payloads_in_process(self):
@@ -1556,8 +1609,13 @@ class Robustness(HookCase):
             rows += [json.loads(line.decode("utf-8"))["payload"]
                      for line in S.read_fixture(os.path.join(S.CAPTURES, name, "payloads.jsonl")).split(b"\n") if line.strip()]
         rnd = random.Random(1234)
+        main_tp = os.path.join(self.sb.root, "proj", "fuzz-main.jsonl")     # holds a real agent transcript
+        os.makedirs(os.path.dirname(main_tp))
+        S.write_transcript(main_tp, [S.tx_user("메인 질문", "p1")])
+        S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("퍼징 시험의 에이전트 지시"))
         junk = [None, True, False, 0, 1, -7, 2.5, "", " ", "x", "compact", "Stop", "\ud800", "\x00", "가" * 5000, [], [None], ["a", 1],
-                {}, {"type": "text", "text": "t"}, [{"type": "text", "text": "블록"}], self.sb.root, "/nonexistent/x.jsonl"]
+                {}, {"type": "text", "text": "t"}, [{"type": "text", "text": "블록"}], self.sb.root, "/nonexistent/x.jsonl",
+                S.AID, main_tp]
         real = (sys.stdin, sys.stdout)
 
         class Std(object):
@@ -1586,8 +1644,12 @@ class Robustness(HookCase):
                 if out:
                     outputs += 1
                     self.assertEqual((p.get("hook_event_name"), p.get("source")), ("SessionStart", "compact"), p)
-                    self.assertFalse(p.get("agent_id"))
-                    self.assertLessEqual(ci.ulen(context_of(out)), LIMIT)
+                    text = context_of(out)
+                    self.assertLessEqual(ci.ulen(text), LIMIT)
+                    if p.get("agent_id"):
+                        self.assertEqual((p["agent_id"], text.split("\n")[0]), (S.AID, ci.AGENT_HEADER), p)
+                    else:
+                        self.assertTrue(text.startswith(ci.HEADER), p)
         finally:
             sys.stdin, sys.stdout = real
         self.assertGreater(outputs, 5)
@@ -1827,6 +1889,10 @@ class Robustness(HookCase):
         self.assertTrue(os.path.exists(lock))                                  # not ours: left alone
         self.assertEqual(self.sb.turns(SID)[0]["nans"], 1)                     # recorded anyway
         self.assertIn("timeout waiting", self.sb.errors(SID)[0]["error"])
+        ph = self.sb.events(SID)[-1]["ph"]                                     # the wait is visible in events.jsonl
+        self.assertGreaterEqual(ph["lock"], ci.LOCK_WAIT_SECS * 900)
+        self.assertGreaterEqual(ph["lk"], 10)
+        self.assertNotIn("lkd", ph)
         t0 = time.perf_counter()
         cp = self.sb.run(session_start())
         self.assertEqual(cp.returncode, 0)
@@ -1935,23 +2001,53 @@ class EventLog(HookCase):
             self.assertIsInstance(e["ms"], float)
             self.assertEqual(e["keys"], sorted(e["keys"]))
         self.assertEqual(E[0]["keys"], ["cwd", "hook_event_name", "permission_mode", "prompt", "prompt_id", "session_id", "transcript_path"])
+        # phase 5: what a subagent's own compaction did, and its other session starts
+        S.write_transcript(S.agent_transcript_path(tx), S.agent_rows("에이전트 지시"))
+        self.sb.feed(S.agent_compact(tx, agent_type="Explore"))
+        self.sb.feed(S.agent_compact(tx))
+        self.sb.feed(S.agent_compact(tx, aid="a1111111111111111"))
+        self.sb.feed(S.agent_compact(tx, aid="bad/id"))
+        self.sb.feed(session_start("resume", agent_id=S.AID))
+        A = self.sb.events(SID)[len(E):]
+        self.assertEqual([(e["ev"], e["act"], e.get("afile"), e.get("layout"), e.get("why"), e.get("aid")) for e in A], [
+            ("SessionStart", "agent_inject", "new", "flat", None, S.AID),
+            ("SessionStart", "agent_inject", "existing", None, None, S.AID),
+            ("SessionStart", "agent_no_transcript", None, None, "not_found", "a1111111111111111"),
+            ("SessionStart", "agent_bad_id", None, None, None, None),
+            ("SessionStart", "skip_agent", None, None, None, None)])
+        self.assertEqual([e.get("atype") for e in A], ["Explore", "general-purpose", "general-purpose", None, None])
+        self.assertEqual([e["source"] for e in A], ["compact"] * 4 + ["resume"])
+        self.assertTrue(all(e["agent"] is True for e in A))
+        self.assertEqual((A[0]["out"], A[0]["utf16"]), (A[1]["out"], A[1]["utf16"]))
+        self.assertEqual(A[0]["keys"], ["agent_id", "agent_type", "cwd", "hook_event_name", "model", "prompt_id", "session_id",
+                                        "source", "transcript_path"])
 
     def test_a6_no_prompt_or_answer_text_is_logged(self):
         secret_req, secret_ans = "비밀-요청-표식-XYZZY", "비밀-답변-표식-PLUGH 입니다."
         self.sb.feed(ups(secret_req + " 를 처리해줘"))
         self.sb.feed(stop(secret_ans))
         self.sb.feed(session_start())
+        main_tp = os.path.join(self.sb.root, "work", "proj", SID + ".jsonl")     # paths must not be logged either
+        os.makedirs(os.path.dirname(main_tp))
+        S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("비밀-지시-표식-FROTZ 를 수행하세요"))
+        self.assertIn("FROTZ", context_of(self.sb.feed(S.agent_compact(main_tp))))
+        self.sb.feed(S.agent_compact(main_tp, aid="a2222222222222222"))
         with open(os.path.join(self.sb.sdir(SID), "events.jsonl"), "rb") as f:
             raw = f.read()
         self.assertTrue(all(b < 128 for b in raw))
-        for needle in ("XYZZY", "PLUGH", "/work/proj"):
+        for needle in ("XYZZY", "PLUGH", "FROTZ", "/work/proj", self.sb.root, "agents"):
             self.assertNotIn(needle.encode(), raw)
         for line in raw.split(b"\n")[:-1]:
-            self.assertLess(len(line), 600)
+            ph = json.loads(line.decode("ascii")).get("ph")
+            self.assertLess(len(line) - (len(json.dumps(ph)) if ph else 0), 600)
 
     def test_a6_diagnostics_never_create_a_session_directory(self):
+        no_sub = os.path.join(self.sb.root, "proj", SID + ".jsonl")              # a main transcript without subagents/
+        os.makedirs(os.path.dirname(no_sub))
+        S.write_transcript(no_sub, [S.tx_user("메인", "p1")])
         for payload in (ups("/clear"), ups("서브", agent_id="a"), session_start("startup"), session_start("clear"),
-                        {"hook_event_name": "Notification", "session_id": SID}):
+                        {"hook_event_name": "Notification", "session_id": SID}, S.agent_compact(""), S.agent_compact(no_sub),
+                        S.agent_compact(no_sub, aid="..", agent_type="fork"), session_start("resume", agent_id=S.AID)):
             self.assertIsNone(self.sb.feed(payload))
         self.assertEqual(os.listdir(self.sb.base), [])
 
@@ -1988,6 +2084,772 @@ class EventLog(HookCase):
         self.sb.feed(ups("질문"))
         hook = self.sb.meta(SID)["hook"]
         self.assertEqual(hook, {"version": ci.VERSION, "python": "%d.%d.%d" % sys.version_info[:3], "platform": sys.platform})
+
+
+# =============================================================================== phase 5: P1
+FORK_DIRECTIVE = ("<fork-boilerplate>\nYou are a worker fork. The transcript above is the parent's history - inherited "
+                  "reference, not your situation. Execute ONE directive, then stop.\n</fork-boilerplate>\n\n"
+                  "Your directive: 포크 지시: 결제 로그를 정리하고 결과를 표로 남기세요.")
+WORKFLOW_TASK = ("[Workflow harness — computed task] The task text below was computed by the workflow script and follows:\n"
+                 "  재시도 로직을 점검하고\n  결과를 표로 정리하세요.")
+
+
+class AgentCompaction(HookCase):
+    """Phase 5, P1 (docs/phase5-report.md): a subagent's own compaction points it at the verbatim
+    text of its first instruction, copied once into agents/agent-<agent_id>.md. Nothing else of
+    the subagent is recorded and nothing of the main session changes. Row shapes are those of
+    2.1.337 agent transcripts (lab/probe, docs/phase5-report.md)."""
+
+    INSTRUCTION = ("에이전트 작업 지시: 결제 모듈의 재시도 로직을 점검하세요.\n1. 타임아웃 값은 30초로 유지합니다.\n"
+                   "2. 재시도는 최대 3회, 간격은 2초 · 4초 · 8초입니다.\n이모지 확인 🙂 끝.")
+
+    def setUp(self):
+        super().setUp()
+        self.main_tp = os.path.join(self.sb.root, "proj", SID + ".jsonl")
+        os.makedirs(os.path.dirname(self.main_tp))
+        S.write_transcript(self.main_tp, [S.tx_user("메인 질문", "p1")])
+        self.n = 0
+
+    def plant(self, rows, aid=S.AID, run=None):
+        return S.write_transcript(S.agent_transcript_path(self.main_tp, aid, run), rows)
+
+    def agent_file(self, aid=S.AID, sid=SID):
+        return os.path.join(self.sb.sdir(sid), "agents", "agent-%s.md" % aid)
+
+    def bodies(self, aid=S.AID):
+        with open(self.agent_file(aid), "rb") as f:
+            return ci.agent_sections(f.read(), aid)
+
+    def pointer(self, out):
+        """(path, size, preview) of an injected pointer; checks its exact shape on the way."""
+        text = context_of(out)
+        self.assertLessEqual(ci.ulen(text), LIMIT)
+        head, line = text.split("\n")
+        self.assertEqual(head, ci.AGENT_HEADER)
+        m = re.match(r"^파일: (.+) \((\d+\.\d(?:KB|MB))\)(?: \| (.+))?$", line)
+        self.assertTrue(m, line)
+        return m.group(1), m.group(2), m.group(3)
+
+    def first(self, rows, fork=False, aid=S.AID):
+        self.n += 1
+        path = S.write_transcript(os.path.join(self.sb.root, "rows-%d.jsonl" % self.n), rows)
+        return ci.first_instruction(path, aid, fork)
+
+    # -- where the transcript is
+    def test_flat_layout_injects_a_pointer_to_the_verbatim_instruction(self):
+        self.plant(S.agent_rows(self.INSTRUCTION))
+        path, size, preview = self.pointer(self.sb.feed(S.agent_compact(self.main_tp)))
+        body = self.INSTRUCTION.encode("utf-8")
+        self.assertEqual(path, self.agent_file())
+        self.assertEqual(self.bodies(), [body])
+        self.assertEqual(size, ci.fmt_size(len(body)))
+        self.assertEqual(preview, ci.cut(ci.request_preview(self.INSTRUCTION), ci.REQ_PREVIEW_CHARS))
+        self.assertTrue(preview.startswith("에이전트 작업 지시: 결제 모듈의 재시도 로직을 점검하세요. 타임아웃"))
+        self.assertLessEqual(len(preview), ci.REQ_PREVIEW_CHARS)
+        e = self.sb.events(SID)[-1]
+        self.assertEqual((e["act"], e["afile"], e["layout"], e["aid"], e["atype"], e["source"]),
+                         ("agent_inject", "new", "flat", S.AID, "general-purpose", "compact"))
+        self.assertEqual(sorted(os.listdir(self.sb.sdir(SID))), ["agents", "events.jsonl"])     # nothing of the main session
+        self.assertEqual(os.listdir(os.path.dirname(self.agent_file())), ["agent-%s.md" % S.AID])
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_agent_file_layout(self):
+        self.plant(S.agent_rows("지시 본문"))
+        self.sb.feed(S.agent_compact(self.main_tp, agent_type="Explore"))
+        with open(self.agent_file(), "rb") as f:
+            data = f.read()
+        self.assertRegex(data.decode("utf-8"),
+                         r"\A<!-- ctx-index \| agent %s \| session %s \| type Explore -->\n"
+                         r"\n## ◇ 요청 · \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d · 13B\n\n지시 본문\n\Z" % (S.AID, SID))
+        pid, sections = ci.parse_turn_file(data)              # the turn-file parser reads it unchanged
+        self.assertEqual((pid, [(label, body) for label, _ts, body in sections]), (None, [("요청", "지시 본문".encode("utf-8"))]))
+
+    def test_workflow_layout(self):
+        os.makedirs(os.path.join(os.path.splitext(self.main_tp)[0], "subagents", "workflows", "wf_other"))
+        self.plant(S.agent_rows(self.INSTRUCTION), run="wf_0123abcd-e45")
+        path, _size, _preview = self.pointer(self.sb.feed(S.agent_compact(self.main_tp)))
+        self.assertEqual(path, self.agent_file())
+        self.assertEqual(self.bodies(), [self.INSTRUCTION.encode("utf-8")])
+        self.assertEqual(self.sb.events(SID)[-1]["layout"], "workflow")
+
+    def test_payload_path_and_transcript_path_naming_the_agent(self):
+        other = os.path.join(self.sb.root, "elsewhere")
+        os.makedirs(other)
+        named = S.write_transcript(os.path.join(other, "agent-%s.jsonl" % S.AID), S.agent_rows("페이로드 경로의 지시"))
+        self.assertTrue(self.sb.feed(S.agent_compact("", agent_transcript_path=named)))
+        self.assertEqual(self.bodies(), ["페이로드 경로의 지시".encode("utf-8")])
+        self.assertEqual(self.sb.events(SID)[-1]["layout"], "payload")
+        aid2 = "a2222222222222222"
+        for bad in (named, "elsewhere/agent-%s.jsonl" % aid2, 5, None):        # another agent's file, relative, not a path
+            self.assertIsNone(self.sb.feed(S.agent_compact("", aid=aid2, agent_transcript_path=bad)))
+        aid3 = "a3333333333333333"
+        own = S.write_transcript(os.path.join(other, "agent-%s.jsonl" % aid3), S.agent_rows("기록 경로 자체의 지시", aid3))
+        self.assertTrue(self.sb.feed(S.agent_compact(own, aid=aid3)))
+        self.assertEqual(self.sb.events(SID)[-1]["layout"], "tp")
+        self.assertFalse(os.path.exists(self.agent_file(aid2)))
+
+    def test_no_transcript_means_no_output_and_nothing_written(self):
+        payloads = [S.agent_compact(self.main_tp), S.agent_compact(self.main_tp, aid="a9999999999999999"),
+                    S.agent_compact(os.path.join(self.sb.root, "missing", "x.jsonl"))]
+        os.makedirs(os.path.join(os.path.splitext(self.main_tp)[0], "subagents", "workflows", "wf_1"))
+        S.write_transcript(S.agent_transcript_path(self.main_tp, "a9999999999999998"), S.agent_rows("다른 에이전트"))
+        for p in payloads:
+            self.assertIsNone(self.sb.feed(p))
+            info = {}
+            ci.on_agent_compact(p, info)
+            self.assertEqual((info["act"], info["why"]), ("agent_no_transcript", "not_found"))
+        self.assertEqual(os.listdir(self.sb.base), [])
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_workflow_search_is_bounded(self):
+        wf = os.path.join(os.path.splitext(self.main_tp)[0], "subagents", "workflows")
+        for i in range(5):
+            os.makedirs(os.path.join(wf, "wf_%02d" % i))
+        p = S.agent_compact(self.main_tp)
+        saved = ci.AGENT_SCAN_ENTRIES
+        ci.AGENT_SCAN_ENTRIES = 3
+        try:
+            self.assertEqual(ci.find_agent_transcript(p, S.AID), (None, "capped"))
+        finally:
+            ci.AGENT_SCAN_ENTRIES = saved
+        self.assertEqual(ci.find_agent_transcript(p, S.AID), (None, "not_found"))
+        with open(os.path.join(wf, "stray-file"), "wb") as f:                  # files there are not entered either
+            f.write(b"x")
+        self.plant(S.agent_rows("x"), run="wf_03")
+        self.assertEqual(ci.find_agent_transcript(p, S.AID), (os.path.join(wf, "wf_03", "agent-%s.jsonl" % S.AID), "workflow"))
+
+    @unittest.skipIf(os.name == "nt", "symbolic links need extra privileges on Windows")
+    def test_linked_directories_are_not_entered_linked_files_are_read(self):
+        real = os.path.join(self.sb.root, "real")
+        os.makedirs(real)
+        target = S.write_transcript(os.path.join(real, "agent-%s.jsonl" % S.AID), S.agent_rows("링크 너머의 지시"))
+        wf = os.path.join(os.path.splitext(self.main_tp)[0], "subagents", "workflows")
+        os.makedirs(wf)
+        os.symlink(real, os.path.join(wf, "wf_link"))
+        p = S.agent_compact(self.main_tp)
+        self.assertEqual(ci.find_agent_transcript(p, S.AID), (None, "not_found"))
+        os.makedirs(os.path.join(wf, "wf_real"))
+        os.symlink(target, os.path.join(wf, "wf_real", "agent-%s.jsonl" % S.AID))
+        self.assertEqual(ci.find_agent_transcript(p, S.AID)[1], "workflow")
+        self.assertTrue(self.sb.feed(p))
+        self.assertEqual(self.bodies(), ["링크 너머의 지시".encode("utf-8")])
+
+    def test_long_windows_paths_get_the_extended_prefix(self):
+        short = "C:\\Users\\u\\.claude\\projects\\p\\s.jsonl"
+        long_ = "C:\\Users\\u\\" + "d" * 250 + "\\agent-a1.jsonl"
+        self.assertEqual(ci._long(short, nt=True), short)
+        self.assertEqual(ci._long(long_, nt=True), "\\\\?\\" + long_)
+        self.assertEqual(ci._long(long_.replace("\\", "/"), nt=True), "\\\\?\\" + long_)
+        self.assertEqual(ci._long("\\\\?\\" + long_, nt=True), "\\\\?\\" + long_)
+        unc = "\\\\server\\share\\" + "d" * 250 + "\\x.jsonl"
+        self.assertEqual(ci._long(unc, nt=True), "\\\\?\\UNC\\server\\share\\" + "d" * 250 + "\\x.jsonl")
+        self.assertEqual(ci._long("relative\\" + "d" * 300, nt=True), "relative\\" + "d" * 300)
+        self.assertEqual(ci._long(long_, nt=False), long_)
+        if os.name != "nt":
+            self.assertEqual(ci._long("/" + "d" * 300), "/" + "d" * 300)
+
+    # -- which rows are the first instruction
+    def test_plain_instruction_without_its_meta_note_and_later_rows(self):
+        rows = [S.ag_user("지시 원문"), S.ag_user("harness 메모", isMeta=True), S.ag_row("attachment"), S.ag_row("assistant"),
+                S.ag_user("후속 지시 (나중에 받은 메시지)"), S.ag_row("assistant")]
+        self.assertEqual(self.first(rows), (["지시 원문"], None))
+        rows = [S.ag_user("첫 줄"), S.ag_user("바로 이어진 둘째 줄"), S.ag_row("attachment"), S.ag_user("묶음 뒤의 줄")]
+        self.assertEqual(self.first(rows), (["첫 줄", "바로 이어진 둘째 줄"], None))
+
+    def test_workflow_relay_shared_head_and_framed_task(self):
+        relay, head = "사용자 요청 전달: 결제 모듈을 점검해줘", "공유 머리: 이 워크플로의 공통 규칙입니다."
+        rows = [S.ag_user(relay, rowSource="recorded"), S.ag_user(head, rowSource="recorded", sharedHeadBlocks=1),
+                S.ag_user(WORKFLOW_TASK, rowSource="recorded"), S.ag_row("attachment"), S.ag_row("assistant"),
+                S.ag_row("boundary"), S.ag_row("summary")]
+        self.assertEqual(self.first(rows), ([relay, head, WORKFLOW_TASK], None))
+        self.plant(rows, run="wf_77")
+        _path, size, preview = self.pointer(self.sb.feed(S.agent_compact(self.main_tp, agent_type="workflow-agent")))
+        self.assertEqual(self.bodies(), [t.encode("utf-8") for t in (relay, head, WORKFLOW_TASK)])
+        self.assertEqual(preview, "재시도 로직을 점검하고 결과를 표로 정리하세요.")            # the task, without its frame
+        self.assertEqual(size, ci.fmt_size(sum(len(t.encode("utf-8")) for t in (relay, head, WORKFLOW_TASK))))
+
+    def test_fork_started_from_the_main_thread(self):
+        rows = [{"type": "fork-context-ref", "agentId": S.AID, "parentSessionId": SID, "parentLastUuid": "u9", "contextLength": 22},
+                S.ag_row("assistant", message={"id": "m0", "role": "assistant", "model": "claude-test",
+                                               "content": [{"type": "tool_use", "id": "t0", "name": "Agent", "input": {}}]}),
+                S.ag_user([{"type": "tool_result", "tool_use_id": "t0", "content": "Fork started — that fork is you."},
+                           {"type": "text", "text": FORK_DIRECTIVE}]),
+                S.ag_row("assistant"), S.ag_user([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]),
+                S.ag_row("assistant"), S.ag_row("boundary"), S.ag_row("summary"), S.ag_user("경계 뒤의 입력")]
+        for fork in (True, False):
+            self.assertEqual(self.first(rows, fork), ([FORK_DIRECTIVE], None))
+        self.plant(rows)
+        _path, _size, preview = self.pointer(self.sb.feed(S.agent_compact(self.main_tp, agent_type="fork")))
+        self.assertEqual(self.bodies(), [FORK_DIRECTIVE.encode("utf-8")])     # the row's text, verbatim
+        self.assertEqual(preview, "포크 지시: 결제 로그를 정리하고 결과를 표로 남기세요.")
+
+    def test_fork_started_from_a_subagent(self):
+        directive_row = S.ag_user([{"type": "tool_result", "tool_use_id": "t5", "content": "Fork started"},
+                                   {"type": "text", "text": FORK_DIRECTIVE}])
+        copied = [S.ag_user("부모 에이전트의 지시"), S.ag_row("assistant"), S.ag_row("boundary"), S.ag_row("summary"),
+                  S.ag_row("assistant"), S.ag_user("부모가 받은 후속 지시"), S.ag_row("assistant")]
+        rows = copied + [directive_row, S.ag_row("assistant"), S.ag_row("boundary"), S.ag_row("summary"),
+                         S.ag_user([{"type": "text", "text": FORK_DIRECTIVE.replace("포크 지시", "경계 뒤")}])]
+        self.assertEqual(self.first(rows, fork=True), ([FORK_DIRECTIVE], None))
+        self.assertEqual(self.first(rows, fork=False), (["부모 에이전트의 지시"], None))   # known limit without agent_type
+        parent = "a7777777777777777"                                            # copied rows that keep the parent's id
+        rows = [S.ag_user("부모 지시", parent), S.ag_row("assistant", parent), S.ag_row("boundary", parent), directive_row,
+                S.ag_row("assistant"), S.ag_row("boundary")]
+        for fork in (True, False):
+            self.assertEqual(self.first(rows, fork), ([FORK_DIRECTIVE], None))
+
+    def test_forked_skill_and_rows_before_the_first_user_row(self):
+        rows = [S.ag_row("attachment"), S.ag_row("boundary"), S.ag_row("summary"),
+                S.ag_user("스킬 지시 본문", isMeta=True), S.ag_user("스킬 인자"), S.ag_row("attachment"), S.ag_user("나중 줄")]
+        self.assertEqual(self.first(rows), (["스킬 지시 본문", "스킬 인자"], None))
+
+    def test_rows_that_are_not_the_agents_own_user_rows(self):
+        rows = [S.ag_user("다른 에이전트의 줄", "a5555555555555555"),
+                S.ag_user("사이드체인이 아닌 줄", agentId=NOTHING, isSidechain=False),
+                S.ag_user("요약 줄", isCompactSummary=True),
+                {"type": "api-request-blob", "message": {"role": "user", "content": "요청 사본"}},
+                S.ag_user([{"type": "image", "source": {"type": "base64", "data": "AAAA"}}]),     # no text: no section
+                S.ag_user("지시 (agentId 없는 옛 형식)", agentId=NOTHING),
+                S.ag_row("assistant")]
+        self.assertEqual(self.first(rows), (["지시 (agentId 없는 옛 형식)"], None))
+        self.assertEqual(self.first([S.ag_row("attachment"), S.ag_row("assistant")]), (None, "empty"))
+        self.assertEqual(self.first([S.ag_user([{"type": "tool_result", "tool_use_id": "t", "content": "x"}]),
+                                     S.ag_row("assistant"), S.ag_user("   ")]), (None, "empty"))
+        self.assertEqual(self.first([]), (None, "empty"))
+
+    def test_scan_limits_and_lines_still_being_written(self):
+        big = "큰 지시 " * 200
+        saved = ci.AGENT_SCAN_BYTES
+        ci.AGENT_SCAN_BYTES = 600
+        try:
+            self.assertEqual(self.first([S.ag_user(big), S.ag_row("assistant")]), (None, "too_big"))
+            self.assertEqual(self.first([S.ag_row("attachment", attachment={"x": "y" * 900}), S.ag_user("지시")]),
+                             (None, "too_big"))
+            head = [S.ag_user([{"type": "text", "text": FORK_DIRECTIVE}]), S.ag_row("assistant")]
+            ci.AGENT_SCAN_BYTES = sum(len(json.dumps(r, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+                                      for r in head) + 10                   # room for the directive and the row after it
+            fork_rows = head + [S.ag_row("attachment", attachment={"x": "y" * 900}), S.ag_row("boundary")]
+            self.assertEqual(self.first(fork_rows, fork=True), ([FORK_DIRECTIVE], None))   # found before the budget ran out
+            self.assertEqual(self.first(fork_rows[:1] + fork_rows[2:], fork=True), (None, "too_big"))  # run not ended yet
+        finally:
+            ci.AGENT_SCAN_BYTES = saved
+        path = os.path.join(self.sb.root, "partial.jsonl")
+        line = json.dumps(S.ag_user("쓰는 중인 줄"), ensure_ascii=False).encode("utf-8")
+        with open(path, "wb") as f:
+            f.write(line)                                                     # no newline yet: the CLI is still writing it
+        self.assertEqual(ci.first_instruction(path, S.AID), (None, "empty"))
+        with open(path, "wb") as f:
+            f.write(line + b"\n" + json.dumps(S.ag_row("assistant")).encode("ascii")[:30])
+        self.assertEqual(ci.first_instruction(path, S.AID), (["쓰는 중인 줄"], None))
+        self.assertEqual(ci.first_instruction(self.sb.root, S.AID), (None, "unreadable"))
+        self.assertEqual(ci.first_instruction(os.path.join(self.sb.root, "none.jsonl"), S.AID), (None, "unreadable"))
+
+    def test_instruction_too_big_is_not_cut_and_nothing_is_written(self):
+        self.plant(S.agent_rows("큰 지시 " * 400))
+        saved = ci.AGENT_SCAN_BYTES
+        ci.AGENT_SCAN_BYTES = 1000
+        try:
+            self.assertIsNone(self.sb.feed(S.agent_compact(self.main_tp)))
+            info = {}
+            ci.on_agent_compact(S.agent_compact(self.main_tp), info)
+        finally:
+            ci.AGENT_SCAN_BYTES = saved
+        self.assertEqual((info["act"], info["why"], info["layout"]), ("agent_no_instruction", "too_big", "flat"))
+        self.assertEqual(os.listdir(self.sb.base), [])
+
+    # -- verbatim
+    def test_text_is_stored_byte_for_byte(self):
+        text = "첫 줄\r\n둘째 줄 🙂 漢字 かな\tタブ\x00널 뒤\n\n  들여쓴 줄\u2028끝"
+        self.plant(S.agent_rows(text))
+        path, size, _preview = self.pointer(self.sb.feed(S.agent_compact(self.main_tp)))
+        self.assertEqual(self.bodies(), [text.encode("utf-8")])
+        self.assertEqual(size, ci.fmt_size(len(text.encode("utf-8"))))
+        lone = "앞\ud800뒤"                                                    # written by the CLI as a \\ud800 escape
+        aid = "a4444444444444444"
+        tx = S.agent_transcript_path(self.main_tp, aid)
+        with open(tx, "wb") as f:
+            for row in S.agent_rows(lone, aid):
+                f.write(json.dumps(row, ensure_ascii=True).encode("ascii") + b"\n")
+        self.assertTrue(self.sb.feed(S.agent_compact(self.main_tp, aid=aid)))
+        self.assertEqual(self.bodies(aid), ["앞\ufffd뒤".encode("utf-8")])
+
+    # -- reuse and repair
+    def test_later_compactions_reuse_the_file(self):
+        tx = self.plant(S.agent_rows(self.INSTRUCTION))
+        first = self.sb.feed(S.agent_compact(self.main_tp))
+        with open(self.agent_file(), "rb") as f:
+            stored = f.read()
+        os.remove(tx)                                                         # the transcript is no longer needed
+        for _ in range(3):
+            self.assertEqual(self.sb.feed(S.agent_compact(self.main_tp)), first)
+        with open(self.agent_file(), "rb") as f:
+            self.assertEqual(f.read(), stored)                                # not rewritten
+        E = self.sb.events(SID)
+        self.assertEqual([e["afile"] for e in E], ["new", "existing", "existing", "existing"])
+        self.assertEqual([e.get("layout") for e in E], ["flat", None, None, None])
+
+    def test_damaged_or_foreign_files_are_rebuilt(self):
+        tx = self.plant(S.agent_rows(self.INSTRUCTION))
+        good = self.sb.feed(S.agent_compact(self.main_tp))
+        path = self.agent_file()
+        with open(path, "rb") as f:
+            data = f.read()
+        nl = data.index(b"\n") + 1
+        damaged = [data[:-5], data[:-1], b"", data[:nl], data + b"x", data + b"\n",
+                   re.sub(rb" \xc2\xb7 (\d+)B\n", lambda m: b" \xc2\xb7 %dB\n" % (int(m.group(1)) + 1), data),
+                   data.replace(S.AID.encode("ascii"), b"a0000000000000000", 1),
+                   data.replace("요청".encode("utf-8"), "답변".encode("utf-8"), 1),
+                   data[nl:], b"\xff\xfe" + data]
+        for i, bad in enumerate(damaged):
+            with open(path, "wb") as f:
+                f.write(bad)
+            self.assertEqual(self.sb.feed(S.agent_compact(self.main_tp)), good, i)
+            self.assertEqual(self.bodies(), [self.INSTRUCTION.encode("utf-8")], i)
+            self.assertEqual(self.sb.events(SID)[-1]["afile"], "repaired", i)
+        os.remove(path)
+        os.mkdir(path)                                                        # a directory in its place cannot be replaced:
+        with self.assertRaises(OSError):                                      # in-process the exception reaches the caller,
+            self.sb.feed(S.agent_compact(self.main_tp))
+        self.assertEqual(self.sb.events(SID)[-1]["act"], "error")
+        cp = self.sb.run(S.agent_compact(self.main_tp))                       # the hook process logs it and prints nothing
+        self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"", b""))
+        self.assertEqual(self.sb.all_errors()[-1]["where"], "main")
+        self.assertEqual([x for x in os.listdir(os.path.dirname(path)) if ".tmp" in x], [])
+        shutil.rmtree(path)
+        with open(path, "wb") as f:
+            f.write(data[:-5])
+        os.remove(tx)                                                         # damaged, and nothing to rebuild it from
+        self.assertIsNone(self.sb.feed(S.agent_compact(self.main_tp)))
+        e = self.sb.events(SID)[-1]
+        self.assertEqual((e["act"], e["afile"], e["why"]), ("agent_no_transcript", "bad", "not_found"))
+
+    def test_an_agent_file_over_the_read_cap_is_rebuilt(self):
+        self.plant(S.agent_rows(self.INSTRUCTION))
+        good = self.sb.feed(S.agent_compact(self.main_tp))
+        size = os.path.getsize(self.agent_file())
+        self.assertEqual(ci.AGENT_FILE_MAX, 2 * ci.AGENT_SCAN_BYTES)
+        saved = ci.AGENT_FILE_MAX
+        try:
+            ci.AGENT_FILE_MAX = size                                          # at the cap: read back as it is
+            self.assertEqual(self.sb.feed(S.agent_compact(self.main_tp)), good)
+            ci.AGENT_FILE_MAX = size - 1                                      # over it: not read back, written again
+            self.assertEqual(self.sb.feed(S.agent_compact(self.main_tp)), good)
+        finally:
+            ci.AGENT_FILE_MAX = saved
+        self.assertEqual([e["afile"] for e in self.sb.events(SID)], ["new", "existing", "repaired"])
+        self.assertEqual(self.bodies(), [self.INSTRUCTION.encode("utf-8")])
+
+    def test_an_agents_directory_that_cannot_be_made_means_no_output(self):
+        self.plant(S.agent_rows(self.INSTRUCTION))
+        os.makedirs(self.sb.sdir(SID))
+        with open(os.path.join(self.sb.sdir(SID), "agents"), "wb") as f:     # a file where the directory should be
+            f.write(b"not a directory")
+        with self.assertRaises(OSError):
+            self.sb.feed(S.agent_compact(self.main_tp))
+        cp = self.sb.run(S.agent_compact(self.main_tp))
+        self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"", b""))
+        self.assertEqual([e["where"] for e in self.sb.all_errors()], ["main"])
+        self.assertEqual([e["act"] for e in self.sb.events(SID)], ["error", "error"])
+        self.assertEqual(sorted(os.listdir(self.sb.sdir(SID))), ["agents", "errors.jsonl", "events.jsonl"])
+
+    # -- inputs that are not used
+    def test_unusable_agent_ids(self):
+        self.sb.feed(ups("메인 질문", "p1"))
+        for aid in (S.AID + "\n", "a/b", "a\\b", "..", "a.b", "a" * 129, "에이전트", " a1", True, 5, 1.5, ["a1"], {"a": 1}):
+            self.assertIsNone(self.sb.feed(S.agent_compact(self.main_tp, aid=aid)), aid)
+            self.assertEqual(self.sb.events(SID)[-1]["act"], "agent_bad_id", aid)
+        self.assertFalse(os.path.exists(os.path.join(self.sb.sdir(SID), "agents")))
+        for aid in ("a" + "l" * 63 + "-" + "0123456789abcdef", "h" * 128, "hook-agent-1b4e28ba-2fa1-11d2-883f-0016d3cca427", "x"):
+            self.plant(S.agent_rows("지시 " + aid, aid), aid=aid)
+            self.assertTrue(self.sb.feed(S.agent_compact(self.main_tp, aid=aid)), aid)
+            self.assertEqual(self.bodies(aid), [("지시 " + aid).encode("utf-8")])
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_unusable_transcript_paths(self):
+        self.plant(S.agent_rows("지시"))
+        self.sb.feed(ups("메인 질문", "p1"))
+        cwd = os.path.join(self.sb.root, "cwd")                               # an empty path would mean cwd/subagents/...
+        os.makedirs(os.path.join(cwd, "subagents"))
+        S.write_transcript(os.path.join(cwd, "subagents", "agent-%s.jsonl" % S.AID), S.agent_rows("cwd 아래의 엉뚱한 기록"))
+        os.makedirs(os.path.join(self.sb.root, "dir.jsonl"))
+        saved = os.getcwd()
+        os.chdir(cwd)
+        try:
+            for tp, why in (("", "no_path"), (None, "no_path"), (NOTHING, "no_path"), ("x.jsonl", "bad_path"),
+                            (os.path.join("proj", SID + ".jsonl"), "bad_path"), (5, "bad_path"), ([self.main_tp], "bad_path"),
+                            (self.main_tp[:-6] + "\x00.jsonl", "bad_path"), (self.main_tp[:-6] + ".json", "bad_path"),
+                            (self.main_tp[:-6], "bad_path"), (os.path.join(self.sb.root, "dir.jsonl"), "not_found")):
+                self.assertIsNone(self.sb.feed(S.agent_compact(tp)), repr(tp))
+                e = self.sb.events(SID)[-1]
+                self.assertEqual((e["act"], e["why"]), ("agent_no_transcript", why), repr(tp))
+        finally:
+            os.chdir(saved)
+        self.assertFalse(os.path.exists(os.path.join(self.sb.sdir(SID), "agents")))
+        self.assertTrue(ci._usable_path(self.main_tp[:-6] + ".JSONL"))          # the extension in any case
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_agent_type_cannot_forge_the_header_or_a_section(self):
+        self.plant(S.agent_rows("지시"))
+        evil = "x -->\n\n## ◇ 요청 · 2026-01-01T00:00:00+09:00 · 6B\n\n가짜\n | session s | type y"
+        self.assertTrue(self.sb.feed(S.agent_compact(self.main_tp, agent_type=evil)))
+        self.assertEqual(self.bodies(), ["지시".encode("utf-8")])
+        with open(self.agent_file(), "rb") as f:
+            head = f.read().split(b"\n")[0].decode("ascii")
+        self.assertRegex(head, r"^<!-- ctx-index \| agent %s \| session %s \| type [0-9A-Za-z_.:@+-]{1,80} -->$" % (S.AID, SID))
+        types = [evil]
+        for i, value in enumerate((None, "", 5, ["fork"], "가" * 200, "fork\n")):
+            aid = "a66666666666666%02d" % i
+            self.plant(S.agent_rows("지시", aid), aid=aid)
+            self.assertTrue(self.sb.feed(S.agent_compact(self.main_tp, aid=aid, agent_type=value)))
+            types.append(value)
+        got = [e["atype"] for e in self.sb.events(SID)]
+        self.assertEqual(got[1:], ["-", "-", "-", "-", "_" * 80, "fork_"])
+        for t in got:
+            self.assertRegex(t, r"^[0-9A-Za-z_.:@+-]{1,80}$")
+
+    def test_a_pointer_that_cannot_fit_is_not_printed(self):
+        line = lambda p, tail="": ci.AGENT_HEADER + "\n파일: %s (0.1KB)%s" % (p, tail)
+        self.assertEqual(ci.agent_pointer("/x/agent-a1.md", 100, "미리보기"), line("/x/agent-a1.md", " | 미리보기"))
+        self.assertEqual(ci.agent_pointer("/x/agent-a1.md", 100, ""), line("/x/agent-a1.md"))
+        room = LIMIT - ci.ulen(line(""))
+        self.assertEqual(ci.agent_pointer("/" * room, 100, "미리보기"), line("/" * room))      # the preview goes first
+        self.assertEqual(ci.ulen(ci.agent_pointer("/" * room, 100, "미")), LIMIT)
+        self.assertIsNone(ci.agent_pointer("/" * (room + 1), 100, ""))                      # the path is never cut
+        self.plant(S.agent_rows("지시"))
+        os.environ["CTX_INDEX_DIR"] = os.path.join(self.sb.base, "d" * (LIMIT + 10))         # only a string: never created
+        info = {}
+        self.assertIsNone(ci.on_agent_compact(S.agent_compact(self.main_tp), info))
+        self.assertEqual((info["act"], info["why"], info["layout"]), ("agent_too_long", "cap", "flat"))
+        os.environ["CTX_INDEX_DIR"] = self.sb.base
+        self.assertEqual(os.listdir(self.sb.base), [])
+
+    # -- the main session is not touched
+    def test_main_session_state_is_untouched_and_its_next_index_identical(self):
+        def main_events(sb, agents):
+            outs = []
+            for i in (1, 2, 3):
+                sb.feed(ups("메인 질문 %d: 결제 모듈을 봐줘" % i, "p%d" % i))
+                if agents and i == 2:
+                    outs.append(("agent", sb.feed(S.agent_compact(self.main_tp))))
+                sb.feed(stop("메인 답변 %d 입니다. 내용을 정리했습니다." % i, "p%d" % i))
+            outs.append(("main", sb.feed(session_start(pid="p3"))))
+            if agents:
+                outs.append(("agent", sb.feed(S.agent_compact(self.main_tp))))
+                outs.append(("agent", sb.feed(S.agent_compact(self.main_tp))))
+            sb.feed(ups("메인 질문 4", "p4"))
+            sb.feed(stop("메인 답변 4 입니다. 마무리했습니다.", "p4"))
+            outs.append(("main", sb.feed(session_start(pid="p4"))))
+            return [(k, context_of(o).replace(sb.base, "<BASE>")) for k, o in outs]
+
+        self.plant(S.agent_rows(self.INSTRUCTION))
+        got = main_events(self.sb, True)
+        control = S.Sandbox()
+        try:
+            with control:
+                want = main_events(control, False)
+                want_state = (control.turns(SID), control.compactions(SID), [control.turn_bytes(SID, n) for n in (1, 2, 3, 4)])
+        finally:
+            control.destroy()
+        self.assertEqual([t for k, t in got if k == "main"], [t for _k, t in want])
+        self.assertEqual(len([t for k, t in got if k == "agent"]), 3)
+        strip = lambda turns: [{k: v for k, v in t.items() if k not in ("t0", "t1")} for t in turns]
+        strip_c = lambda rows: [{k: v for k, v in r.items() if k != "ts"} for r in rows]
+        clean = lambda b: re.sub(rb"\d{4}-\d\d-\d\dT[0-9:+-]+", b"T", b)
+        self.assertEqual(strip(self.sb.turns(SID)), strip(want_state[0]))
+        self.assertEqual(strip_c(self.sb.compactions(SID)), strip_c(want_state[1]))
+        self.assertEqual([clean(self.sb.turn_bytes(SID, n)) for n in (1, 2, 3, 4)], [clean(b) for b in want_state[2]])
+        self.assertEqual(sorted(os.listdir(self.sb.sdir(SID))),
+                         ["agents", "compactions.jsonl", "events.jsonl", "index.md", "meta.json", "turns"])
+
+    def test_a_session_directory_with_only_agent_files_serves_the_main_session(self):
+        def main_events(sb):
+            outs = [sb.feed(session_start(pid="p1"))]                         # compaction before any recorded turn
+            sb.feed(ups("메인 질문 1", "p1"))
+            sb.feed(stop("메인 답변 1 입니다. 내용을 정리했습니다.", "p1"))
+            outs.append(sb.feed(session_start(pid="p1")))
+            outs = [o.replace(json.dumps(sb.base)[1:-1], "<BASE>") if o else o for o in outs]
+            turns = [{k: v for k, v in t.items() if k not in ("t0", "t1")} for t in sb.turns(SID)]
+            return outs, turns, [{k: v for k, v in r.items() if k != "ts"} for r in sb.compactions(SID)]
+
+        self.plant(S.agent_rows(self.INSTRUCTION))
+        self.assertTrue(self.sb.feed(S.agent_compact(self.main_tp)))          # the hook came in mid-session: agents/ only
+        self.assertEqual(sorted(os.listdir(self.sb.sdir(SID))), ["agents", "events.jsonl"])
+        got = main_events(self.sb)
+        control = S.Sandbox()
+        try:
+            with control:
+                want = main_events(control)
+        finally:
+            control.destroy()
+        self.assertEqual(got, want)
+        self.assertEqual([t["n"] for t in got[1]], [1])                       # the agent file is not taken for a turn
+        self.assertEqual(self.sb.all_errors(), [])
+
+    # -- separate processes
+    def test_process_output_is_ascii_json_and_exits_zero(self):
+        self.plant(S.agent_rows(self.INSTRUCTION))
+        cp = self.sb.run(S.agent_compact(self.main_tp))
+        self.assertEqual((cp.returncode, cp.stderr), (0, b""))
+        self.assertTrue(all(b < 128 for b in cp.stdout))
+        self.assertEqual(self.pointer(cp.stdout)[0], self.agent_file())
+        for payload in (ups("서브 프롬프트", agent_id=S.AID), stop("서브 답변", agent_id=S.AID),
+                        session_start("resume", agent_id=S.AID), S.agent_compact(self.main_tp, aid="a1/2")):
+            cp = self.sb.run(payload)
+            self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"", b""))
+
+    def test_parallel_agent_compactions_and_main_hooks(self):
+        aids = ["a%016x" % (i + 1) for i in range(6)]
+        for aid in aids:
+            self.plant(S.agent_rows("지시 %s: 병렬 시험" % aid, aid), aid=aid)
+        env = dict(os.environ, CTX_INDEX_DIR=self.sb.base)
+        jobs = []
+        for i, aid in enumerate(aids):
+            jobs.append(("main", ups("병렬 메인 질문 %d" % i, "q%d" % i)))
+            jobs.append((aid, S.agent_compact(self.main_tp, aid=aid)))
+            jobs.append((aids[0], S.agent_compact(self.main_tp, aid=aids[0])))     # the same agent again and again
+        procs = []
+        for who, payload in jobs:
+            p = subprocess.Popen([sys.executable, S.HOOK], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=env)
+            procs.append((who, p, json.dumps(payload).encode("utf-8")))
+        outs = {}
+        for who, p, data in procs:
+            out, err = p.communicate(data, timeout=120)
+            self.assertEqual((p.returncode, err), (0, b""))
+            if who == "main":
+                self.assertEqual(out, b"")
+            else:
+                outs.setdefault(who, set()).add(out)
+        for aid in aids:
+            self.assertEqual(len(outs[aid]), 1, aid)                           # one and the same pointer every time
+            self.assertEqual(self.bodies(aid), [("지시 %s: 병렬 시험" % aid).encode("utf-8")])
+        self.assertEqual(len(self.sb.turns(SID)), 6)
+        self.assertEqual([n for n in os.listdir(os.path.join(self.sb.sdir(SID), "agents")) if not n.endswith(".md")], [])
+        self.assertEqual(self.sb.all_errors(), [])
+
+
+# =============================================================================== phase 5: latency phases
+class Latency(HookCase):
+    """Calls slower than SLOW_MS carry "ph" in events.jsonl: where the time went. A fake clock
+    drives the hook module's `time`, so nothing here really waits (support.FakeClock)."""
+
+    def clocked(self, payload, clock):
+        with mock.patch.object(ci, "time", clock):
+            return self.sb.feed(payload)
+
+    def last(self):
+        return self.sb.events(SID)[-1]
+
+    def foreign_lock(self):
+        lock = os.path.join(self.sb.sdir(SID), ".lock")
+        with open(lock, "wb") as f:
+            f.write(b"99999")
+        return lock
+
+    def test_fast_calls_carry_no_phases(self):
+        clock = S.FakeClock()
+        for payload in (ups("질문"), stop("답변입니다. 내용."), session_start(), S.agent_compact("")):
+            self.clocked(payload, clock)
+        self.assertEqual(clock.sleeps, [])
+        E = self.sb.events(SID)
+        self.assertEqual([(e["ms"], "ph" in e) for e in E], [(0.0, False)] * 4)
+        self.assertEqual(ci.SLOW_MS, 100.0)
+
+    def test_waiting_for_a_lock_held_by_another_call(self):
+        self.sb.feed(ups("질문", "p1"))
+        lock = self.foreign_lock()
+        clock = S.FakeClock(on_sleep=lambda n: n == 7 and os.remove(lock))
+        self.clocked(stop("답변입니다. 내용.", "p1"), clock)
+        e = self.last()
+        self.assertEqual((e["act"], e["ms"]), ("answer", 140.0))
+        ph = e["ph"]
+        self.assertEqual((ph["lk"], ph["lock"]), (7, 140.0))
+        self.assertEqual(ph["mb"], os.path.getsize(os.path.join(self.sb.sdir(SID), "meta.json")))
+        self.assertEqual(ph["tb"], self.sb.turns(SID)[0]["bytes"])
+        self.assertRegex(ph["t0"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}([+-]\d\d:\d\d|Z)?$")
+        self.assertLessEqual(set(ph), {"t0", "cpu", "lock", "lk", "mb", "tb"})
+        self.assertFalse(os.path.exists(lock))
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_refused_lock_creation_is_counted_apart(self):
+        self.sb.feed(ups("질문", "p1"))
+        lock = self.foreign_lock()                                            # Windows: a lock file being deleted
+        real_open, refused = os.open, []
+
+        def fake_open(path, flags, *a, **kw):
+            if path == lock and len(refused) < 6:
+                refused.append(1)
+                raise PermissionError(13, "delete pending (simulated)")
+            return real_open(path, flags, *a, **kw)
+
+        clock = S.FakeClock(on_sleep=lambda n: n == 6 and os.remove(lock))
+        with mock.patch.object(ci.os, "open", fake_open):
+            self.clocked(stop("답변입니다. 내용.", "p1"), clock)
+        ph = self.last()["ph"]
+        self.assertEqual((ph["lkd"], ph["lock"]), (6, 120.0))
+        self.assertNotIn("lk", ph)
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_lock_timeout_takes_no_real_time(self):
+        self.sb.feed(ups("질문", "p1"))
+        self.foreign_lock()
+        t0 = time.perf_counter()
+        self.clocked(stop("답변입니다. 내용.", "p1"), S.FakeClock())
+        self.assertLess(time.perf_counter() - t0, ci.LOCK_WAIT_SECS / 2)
+        ph = self.last()["ph"]
+        self.assertGreaterEqual(ph["lk"], 100)
+        self.assertAlmostEqual(ph["lock"], ci.LOCK_WAIT_SECS * 1000, delta=25)
+        self.assertIn("timeout waiting", self.sb.errors(SID)[0]["error"])
+        self.assertEqual(self.sb.turns(SID)[0]["nans"], 1)
+
+    def test_meta_read_retries(self):
+        self.sb.feed(ups("질문", "p1"))
+        meta = os.path.join(self.sb.sdir(SID), "meta.json")
+        real_open, n = open, []
+
+        def fake_open(path, mode="r", *a, **kw):
+            if path == meta and mode == "rb" and len(n) < 3:
+                n.append(1)
+                raise PermissionError(13, "in use (simulated)")
+            return real_open(path, mode, *a, **kw)
+
+        clock = S.FakeClock()
+        with mock.patch.object(ci, "open", fake_open, create=True):
+            self.clocked(stop("답변입니다. 내용.", "p1"), clock)
+        self.assertEqual(clock.sleeps, [0.02, 0.04, 0.06])
+        ph = self.last()["ph"]
+        self.assertEqual((ph["rr"], ph["load"]), (3, 120.0))
+        self.assertEqual(self.sb.turns(SID)[0]["nans"], 1)
+
+    def test_replace_retries_and_the_direct_write_fallback(self):
+        self.sb.feed(ups("질문", "p1"))
+        sdir = self.sb.sdir(SID)
+        meta = os.path.join(sdir, "meta.json")
+        for k, fallback in ((3, False), (10, True)):
+            real_replace, n = os.replace, []
+
+            def fake_replace(src, dst, *a, **kw):
+                if dst == meta and len(n) < k:
+                    n.append(1)
+                    raise PermissionError(13, "in use (simulated)")
+                return real_replace(src, dst, *a, **kw)
+
+            clock = S.FakeClock()
+            with mock.patch.object(ci.os, "replace", fake_replace):
+                self.clocked(stop("답변 %d 입니다. 내용." % k, "p1"), clock)
+            self.assertEqual(clock.sleeps, [0.02 * (i + 1) for i in range(k)])
+            ph = self.last()["ph"]
+            self.assertEqual((ph["rp"], ph.get("rpf")), (k, 1 if fallback else None))
+            self.assertAlmostEqual(ph["save"], 1000 * sum(clock.sleeps), delta=0.2)
+            self.assertEqual(ph["mb"], os.path.getsize(meta))                 # the same bytes, by the direct write too
+            self.assertEqual([x for x in os.listdir(sdir) if ".tmp" in x], [])
+        self.assertEqual(self.sb.turns(SID)[0]["nans"], 2)                   # both answers kept, in order
+        self.assertEqual([b for _l, b in self.sb.sections(SID, 1)][1:],
+                         ["답변 3 입니다. 내용.".encode("utf-8"), "답변 10 입니다. 내용.".encode("utf-8")])
+
+    def test_slow_write_shows_as_a_phase_without_counters(self):
+        clock = S.FakeClock()
+        real_open = open
+        turn = os.path.join(self.sb.sdir(SID), "turns", "0001.md")
+
+        def fake_open(path, mode="r", *a, **kw):
+            if path == turn and "a" in mode:
+                clock.now += 0.15                                             # an append that takes 150 ms
+            return real_open(path, mode, *a, **kw)
+
+        with mock.patch.object(ci, "open", fake_open, create=True):
+            self.clocked(ups("질문", "p1"), clock)
+        e = self.last()
+        self.assertEqual((e["ms"], e["ph"]["write"]), (150.0, 150.0))
+        for key in ("lk", "lkd", "rr", "rp", "rpf", "lock", "load", "save"):
+            self.assertNotIn(key, e["ph"])
+
+    def test_transcript_reads_are_their_own_phase(self):
+        tx = os.path.join(self.sb.root, "t.jsonl")
+        S.write_transcript(tx, [S.tx_user("질문", "p1"), S.tx_assistant("트랜스크립트의 답변입니다.")])
+        self.sb.feed(ups("질문", "p1", transcript_path=tx))
+        clock = S.FakeClock(step=0.03)                                        # every timed span "takes" 30 ms per clock read
+        self.clocked(stop(None, "p1", transcript_path=tx), clock)             # answer read from the transcript, outside the lock
+        e = self.last()
+        self.assertEqual(e["src"], "transcript")
+        self.assertGreaterEqual(e["ph"]["txr"], 60.0)                         # tail read + size check
+        S.write_transcript(tx, [S.tx_user("질문", "p1"), S.tx_assistant("답"), S.tx_user("대기열의 질문", "q2")])
+        self.clocked(stop("대기열 질문의 답변입니다.", "q2", transcript_path=tx), clock)   # request read inside the lock
+        e = self.last()
+        self.assertEqual(e["act"], "orphan_turn")
+        self.assertGreaterEqual(e["ph"]["txr"], 60.0)
+        main_tp = os.path.join(self.sb.root, "proj", SID + ".jsonl")
+        os.makedirs(os.path.dirname(main_tp))
+        S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("지시"))
+        self.clocked(S.agent_compact(main_tp), clock)
+        ph = self.last()["ph"]
+        self.assertGreaterEqual(ph["txr"], 60.0)                              # finding and reading the agent's transcript
+        self.assertGreaterEqual(ph["write"], 30.0)
+        self.assertGreaterEqual(ph["load"], 30.0)                             # looking for an existing agent file
+
+    def test_threshold_is_more_than_100ms_after_rounding(self):
+        self.sb.feed(ups("질문"))
+        p = stop("x")
+        for ms, has in ((99.9, False), (100.0, False), (100.04, False), (100.1, True), (264.0, True)):
+            info = {"act": "answer", "ph": {"lock": 50.04, "lk": 2, "rr": 0, "save": 0.0, "mb": 120},
+                    "_w0": time.time(), "_c0": None}
+            ci.log_event(p, info, ms)
+            e = self.last()
+            self.assertEqual("ph" in e, has, ms)
+            if has:
+                self.assertEqual({k: v for k, v in e["ph"].items() if k != "t0"}, {"lock": 50.0, "lk": 2, "mb": 120})
+        info = {"act": "answer", "ph": {"lock": float("inf"), "lk": True, "x": 5, "load": -1.0}, "_w0": "?", "_c0": "?"}
+        ci.log_event(p, info, 300.0)
+        self.assertNotIn("ph", self.last())                                   # nothing usable: no "ph" at all
+        self.assertEqual(self.last()["act"], "answer")
+
+    def test_timing_changes_nothing_else(self):
+        def scenario(sb, clock):
+            tx = os.path.join(sb.root, "t.jsonl")
+            S.write_transcript(tx, [S.tx_user("질문 1", "p1"), S.tx_assistant("트랜스크립트 답변 1 입니다.")])
+            outs = []
+            with mock.patch.object(ci, "time", clock):
+                for payload in (ups("질문 1", "p1", transcript_path=tx), ups("작업 중 입력", "p1", transcript_path=tx),
+                                stop(None, "p1", transcript_path=tx), ups("질문 2", "p2"), stop("답변 2 입니다. 내용.", "p2"),
+                                session_start(pid="p2")):
+                    outs.append(sb.feed(payload))
+            outs = [o.replace(json.dumps(sb.base)[1:-1], "<BASE>") if o else o for o in outs]
+            with open(os.path.join(sb.sdir(SID), "index.md"), "rb") as f:
+                index = f.read().decode("utf-8").replace(sb.base, "<BASE>")
+            turns = [{k: v for k, v in t.items() if k not in ("t0", "t1")} for t in sb.turns(SID)]
+            return outs, [sb.sections(SID, n) for n in (1, 2)], turns, index.split("\n\n<!--")[0], sb.events(SID)
+
+        fast = scenario(self.sb, S.FakeClock())
+        other = S.Sandbox()
+        try:
+            with other:
+                slow = scenario(other, S.FakeClock(step=0.05))
+        finally:
+            other.destroy()
+        self.assertEqual(fast[:4], slow[:4])
+        self.assertFalse(any("ph" in e for e in fast[4]))
+        self.assertTrue(all("ph" in e for e in slow[4]))
+        for e in slow[4]:
+            self.assertTrue(all(ord(c) < 128 for c in json.dumps(e["ph"])))
+            self.assertLess(len(json.dumps(e["ph"])), 300)
+            for k, v in e["ph"].items():
+                self.assertTrue(k == "t0" or (isinstance(v, (int, float)) and v > 0), (k, v))
+
+    def test_a_slow_hook_process_still_prints_nothing_and_exits_zero(self):
+        self.sb.feed(ups("질문", "p1"))
+        lock = self.foreign_lock()
+        timer = threading.Timer(0.4, os.remove, [lock])
+        timer.start()
+        try:
+            cp = self.sb.run(stop("답변입니다. 내용.", "p1"))
+        finally:
+            timer.join()
+        self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"", b""))
+        e = self.last()
+        self.assertGreater(e["ms"], ci.SLOW_MS)
+        self.assertGreaterEqual(e["ph"]["lk"], 1)
+        self.assertGreater(e["ph"]["lock"], 100.0)
+        self.assertEqual(self.sb.all_errors(), [])
 
 
 # =============================================================================== rebuild / reconcile

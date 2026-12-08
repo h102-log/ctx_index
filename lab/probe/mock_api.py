@@ -3,10 +3,10 @@
 Claude Code CLI offline so that genuine hook payloads can be captured.
 Lab tooling for schema probing; not part of the deliverable.
 
-  MOCK_BIG_TOKENS=990000 MOCK_SLOW_SECS=8 python3 mock_api.py [port] [request-log.jsonl]
+  MOCK_BIG_TOKENS=990000 MOCK_SUB_TOKENS=172000 MOCK_SLOW_SECS=8 python3 mock_api.py [port] [request-log.jsonl]
 
 The request log stores full API request bodies (CLI system prompt included): keep it out of git."""
-import json, sys, time, threading, itertools, os, re
+import json, sys, time, threading, itertools, os, re, hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG = sys.argv[2] if len(sys.argv) > 2 else "requests.jsonl"
@@ -14,6 +14,20 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 _counter = itertools.count(1)
 _lock = threading.Lock()
 SLOW_IDS = set()
+# Agent compaction check (scen_agent.py, scen_workflow.py): [[AGENTCOMPACT]] / [[WORKFLOW]] hand AGENT_INSTRUCTION to one
+# agent. The agent (its opening carries [[SUBBIG]]) makes a small tool call, then one with a large usage, so it compacts
+# inside its own loop; afterwards it reads the file named by the ctx-index agent pointer, once.
+SUB_MARK = "[[SUBBIG]]"
+FORK_MARK = "<fork-boilerplate>"
+SUMMARY_MARK = "MOCK-COMPACT-SUMMARY"
+CONTINUED = "This session is being continued from a previous conversation"
+AGENT_FILE_RE = re.compile(r"파일: (\S[^\n]*?[/\\]agents[/\\]agent-[0-9A-Za-z_-]{1,128}\.md) \(")   # hooks/ctx_index.py pointer line
+AGENT_INSTRUCTION = ("에이전트 작업 지시: 결제 모듈의 재시도 로직을 점검하세요.\n"
+                     "1. 타임아웃 값은 30초로 유지합니다.\n"
+                     "2. 재시도는 최대 3회, 간격은 2초 · 4초 · 8초입니다.\n"
+                     "3. 결과는 표로 정리하고 로그 경로 /var/log/pay/retry.log 를 인용하세요.\n"
+                     "이모지 확인 \U0001F642 끝.\n" + SUB_MARK)   # the marker sits past the 70-character preview
+SUBBIG_DONE, READ_DONE, SUBBIG_MAX = set(), set(), 3
 
 
 def text_of(content):
@@ -24,6 +38,18 @@ def text_of(content):
         if isinstance(b, dict) and b.get("type") == "text":
             out.append(b.get("text", ""))
     return "\n".join(out)
+
+
+_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+
+
+def typed_text(content):
+    """Text of a message without the CLI's <system-reminder> blocks (CLAUDE.md, git status, hook context...).
+    Markers count only here: the CLI loads every CLAUDE.md above the test project, and this repository's names them."""
+    if isinstance(content, str):
+        return _REMINDER.sub("", content)
+    return "\n".join(t for t in (_REMINDER.sub("", b.get("text", "")) for b in content or []
+                                 if isinstance(b, dict) and b.get("type") == "text") if t.strip())
 
 
 def has_tool_result(content):
@@ -46,11 +72,54 @@ def last_user(messages):
     return {"content": ""}
 
 
+def context_text(messages):
+    """All text of the user and system messages, reminders included (2.1.337 sends hook context as system messages)."""
+    return "\n".join(text_of(m.get("content")) for m in messages or [] if m.get("role") in ("user", "system"))
+
+
+def opening_text(messages):
+    """Typed text of the user messages before the first assistant message: what an agent started from."""
+    out = []
+    for m in messages or []:
+        if m.get("role") == "assistant":
+            break
+        if m.get("role") == "user":
+            out.append(typed_text(m.get("content")))
+    return "\n".join(out)
+
+
+def agent_start(messages):
+    """(index, text) of the message an agent started from: its opening, or a fork's directive (a fork starts from a
+    copy of the main conversation and gets its task in a <fork-boilerplate> message); None outside an agent."""
+    op = opening_text(messages)
+    if SUB_MARK in op:
+        return 0, op
+    for i, m in enumerate(messages or []):
+        if m.get("role") == "user":
+            t = typed_text(m.get("content"))
+            if FORK_MARK in t and SUB_MARK in t:
+                return i, t
+    return None
+
+
+def tool_uses(messages, name):
+    return [b for m in messages or [] if m.get("role") == "assistant" and isinstance(m.get("content"), list)
+            for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == name]
+
+
+def tool_props(body, name):
+    """input_schema properties of an offered tool ({} when it is not offered)."""
+    for t in body.get("tools") or []:
+        if isinstance(t, dict) and t.get("name") == name:
+            return (t.get("input_schema") or {}).get("properties") or {}
+    return {}
+
+
 def plan(body):
     """Decide the canned response: list of content blocks + stop_reason + usage."""
     msgs = body.get("messages", [])
     lu = last_user(msgs)
-    lt = text_of(lu.get("content"))
+    lt = typed_text(lu.get("content"))
     tools = [t.get("name") for t in body.get("tools", []) or []]
     n = next(_counter)
     usage_in = 1200
@@ -58,20 +127,58 @@ def plan(body):
     prompt_text = ""
     for m in reversed(msgs):
         if m.get("role") == "user" and not has_tool_result(m.get("content")):
-            prompt_text = text_of(m.get("content"))
+            prompt_text = typed_text(m.get("content"))
             break
     sys_text = body.get("system")
     if isinstance(sys_text, list):
         sys_text = "\n".join(b.get("text", "") for b in sys_text if isinstance(b, dict))
     sys_text = sys_text or ""
     is_compact = ("create a detailed summary" in lt) or ("summary of the conversation" in lt.lower()) or ("summarize" in sys_text.lower() and "conversation" in sys_text.lower() and not tools)
+    allu = context_text(msgs)
     if is_compact:
-        return n, [{"type": "text", "text": "<analysis>mock analysis</analysis>\n<summary>\nMOCK-COMPACT-SUMMARY #%d: the user asked several probe questions.\n</summary>" % n}], "end_turn", usage_in
+        who = " [agent]" if agent_start(msgs) is not None else ""
+        return n, [{"type": "text", "text": "<analysis>mock analysis</analysis>\n<summary>\nMOCK-COMPACT-SUMMARY #%d%s: the user asked several probe questions.\n</summary>" % (n, who)}], "end_turn", usage_in
+    ptr = AGENT_FILE_RE.search(allu)
+    if ptr and "Read" in tools and not tool_uses(msgs, "Read") and ptr.group(1) not in READ_DONE:
+        READ_DONE.add(ptr.group(1))          # follow the pointer injected after the agent's compaction, once
+        return n, [{"type": "tool_use", "id": "toolu_mock%06d" % n, "name": "Read", "input": {"file_path": ptr.group(1)}}], "tool_use", usage_in
+    start = agent_start(msgs)
+    if start is not None and not ptr and SUMMARY_MARK not in allu and CONTINUED not in allu:
+        # An agent that has not compacted yet. 2.1.337 compacts an agent "reactively": it keeps the newest round and
+        # summarizes the rounds before it, and gives up when those hold no assistant message. So the agent first makes
+        # a small tool call, then one whose usage crosses the threshold (a final answer would end the agent instead).
+        rounds = sum(1 for m in msgs[start[0]:] if m.get("role") == "assistant")
+        nm = "Bash" if "Bash" in tools else "Glob" if "Glob" in tools else None
+        key = hashlib.sha1(start[1].encode("utf-8", "replace")).hexdigest()
+        inp = {"command": "echo sub-probe-%d" % (rounds + 1), "description": "probe"} if nm == "Bash" else {"pattern": "*.md"}
+        if nm and rounds == 0:
+            return n, [{"type": "text", "text": "점검을 시작합니다 (#%d)" % n},
+                       {"type": "tool_use", "id": "toolu_mock%06d" % n, "name": nm, "input": inp}], "tool_use", usage_in
+        if nm and rounds == 1 and has_tool_result(lu.get("content")) and key not in SUBBIG_DONE and len(SUBBIG_DONE) < SUBBIG_MAX:
+            SUBBIG_DONE.add(key)
+            return n, [{"type": "text", "text": "긴 작업을 이어갑니다 (#%d)" % n},
+                       {"type": "tool_use", "id": "toolu_mock%06d" % n, "name": nm, "input": inp}], "tool_use", int(os.environ.get("MOCK_SUB_TOKENS", "172000"))
     if has_tool_result(lu.get("content")):
         if last_tool_name(msgs) == "Read":      # [[READTURN]]: report what the Read of a turn file returned
             got = " ".join(str(b.get("content"))[:200] for b in lu["content"] if isinstance(b, dict) and b.get("type") == "tool_result")
             return n, [{"type": "text", "text": "턴 파일을 읽은 결과입니다 (#%d): %s" % (n, got.replace("\n", " ")[:200])}], "end_turn", usage_in
         return n, [{"type": "text", "text": "## 결과\n\n도구 실행을 마쳤습니다. 최종 답변 #%d 입니다.\n\n- 항목 A\n- 항목 B" % n}], "end_turn", usage_in
+    if ("[[AGENTCOMPACT]]" in prompt_text or "[[AGENTFORK]]" in prompt_text) and ("Agent" in tools or "Task" in tools):
+        nm = "Agent" if "Agent" in tools else "Task"
+        inp = {"description": "ctx-index agent compaction probe", "prompt": AGENT_INSTRUCTION}
+        # [[AGENTFORK]]: a fork inherits the whole conversation; 2.1.337 offers it only by name, with the fork gate on
+        inp["subagent_type"] = "general-purpose" if "[[AGENTCOMPACT]]" in prompt_text else "fork"
+        if "run_in_background" in tool_props(body, nm):
+            inp["run_in_background"] = False     # 2.1.337 runs agents in the background unless told otherwise
+        return n, [{"type": "tool_use", "id": "toolu_mock%06d" % n, "name": nm, "input": inp}], "tool_use", usage_in
+    if "[[WORKFLOW]]" in prompt_text:
+        if "Workflow" in tools:
+            script = ("export const meta = { name: 'ctxprobe', description: 'ctx-index agent compaction probe' }\n"
+                      "const r = await agent(args.prompt)\n"
+                      "return r\n")
+            return n, [{"type": "tool_use", "id": "toolu_mock%06d" % n, "name": "Workflow",
+                        "input": {"script": script, "args": {"prompt": AGENT_INSTRUCTION}}}], "tool_use", usage_in
+        return n, [{"type": "text", "text": "Workflow 도구가 요청에 없습니다 (#%d): %s" % (n, ", ".join(sorted(str(t) for t in tools)))}], "end_turn", usage_in
     if "[[SLOW]]" in prompt_text:
         SLOW_IDS.add(n)
     if "[[TOOL]]" in prompt_text and "Bash" in tools:
@@ -145,6 +252,7 @@ class H(BaseHTTPRequestHandler):
         n, blocks, stop, usage_in = plan(body)
         rec.update({"kind": "messages", "n": n, "model": body.get("model"), "stream": body.get("stream"),
                     "n_tools": len(body.get("tools") or []), "n_messages": len(body.get("messages") or []),
+                    "tools": [t.get("name") for t in body.get("tools") or [] if isinstance(t, dict)],
                     "system": body.get("system"), "messages": body.get("messages"), "reply": blocks, "stop": stop})
         with _lock, open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
