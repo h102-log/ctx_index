@@ -1,0 +1,58 @@
+name: "사용 환경 보고"
+description: "써 본 환경에서 어땠는지 알려 주세요. 특히 macOS와 Linux 실사용 결과가 필요합니다."
+body:
+  - type: markdown
+    attributes:
+      value: |
+        문제가 없었다는 보고도 도움이 됩니다. 지금까지 실사용으로 확인한 환경은 Windows 11뿐입니다.
+        측정 결과에는 세션 ID와 폴더 이름이 들어 있을 수 있습니다. 올리기 전에 가릴 부분을 가려 주세요.
+  - type: dropdown
+    id: result
+    attributes:
+      label: "결과"
+      options:
+        - "잘 동작함"
+        - "동작하지만 문제가 있음"
+        - "동작하지 않음"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: "OS"
+      placeholder: "예: macOS 15 (Apple Silicon), Ubuntu 24.04, Windows 11"
+    validations:
+      required: true
+  - type: input
+    id: claude-code
+    attributes:
+      label: "Claude Code 버전"
+      description: "claude --version 출력"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: "Python 버전"
+  - type: input
+    id: period
+    attributes:
+      label: "써 본 기간"
+      placeholder: "예: 1주, 압축 10번쯤"
+  - type: textarea
+    id: status
+    attributes:
+      label: "설치 상태"
+      description: "python tools/install_hook.py --status 출력"
+      render: text
+  - type: textarea
+    id: measure
+    attributes:
+      label: "측정 결과(선택)"
+      description: "python tools/ctx_index_measure.py --days 14 출력 가운데 [1]과 [4] 부분. 세션별 표 [3]은 빼도 됩니다."
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: "그 밖에"
+      description: "모델이 압축 뒤 턴 파일을 읽었는지, 불편했던 점 등"

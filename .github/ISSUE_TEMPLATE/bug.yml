@@ -1,0 +1,47 @@
+name: "동작하지 않음 · 버그"
+description: "턴이 기록되지 않거나, 압축 뒤 목차가 들어가지 않거나, 오류가 날 때"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        아래 출력에는 세션 ID와 폴더 이름이 들어 있을 수 있습니다. 올리기 전에 가릴 부분을 가려 주세요.
+        턴 파일(`turns/*.md`)과 `agents/*.md`에는 프롬프트와 답변 원문이 있으니 내용을 그대로 올리지 마세요.
+  - type: textarea
+    id: what
+    attributes:
+      label: "무슨 일이 있었나요"
+      description: "무엇을 했고, 무엇을 기대했고, 실제로는 어땠는지 적어 주세요."
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: "OS"
+      placeholder: "예: Windows 11, macOS 15, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: claude-code
+    attributes:
+      label: "Claude Code 버전"
+      description: "claude --version 출력"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: "Python 버전"
+      description: "설치 도우미를 실행한 Python"
+  - type: textarea
+    id: status
+    attributes:
+      label: "설치 상태"
+      description: "python tools/install_hook.py --status 출력"
+      render: text
+  - type: textarea
+    id: errors
+    attributes:
+      label: "errors.jsonl"
+      description: "~/.claude/ctx-index/errors.jsonl 과 해당 세션 디렉터리의 errors.jsonl 내용(파일이 있을 때만)"
+      render: text
