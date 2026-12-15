@@ -8,6 +8,7 @@ compared with the expected values, tool by tool and session by session. The phas
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -975,6 +976,46 @@ class AgentRecords(unittest.TestCase):
         self.assertIn("주입하지 못한 이유: not_found 1", self.lines)
         self.assertIn("훅 1.0.0이 기록만 하고 건너뛴 에이전트 압축(skip_agent): 2회 — 1.1.0부터 지시 파일을 주입합니다.", self.lines)
         self.assertTrue(any(line.startswith("지시 파일: existing 1, new 1 (") for line in self.lines))
+
+    def test_c_english_report(self):
+        """--lang en: the same report in English; the Korean one is the default and unchanged."""
+        self.assertEqual(measure.render_text(self.rep, "ko"), measure.render_text(self.rep))
+        en = [" ".join(line.split()) for line in measure.render_text(self.rep, "en").split("\n")]
+        self.assertEqual(len(en), len(self.lines))
+        self.assertEqual([line for line in en if re.search("[\uac00-\ud7a3]", line)], [])
+        self.assertEqual(en[0], "ctx-index real-use measurement")
+        self.assertIn("hook calls over 100ms: 3 · with a phase record: 2 (of them lock waits 1 · lock create refused 0 · "
+                      "meta read retries 0 · meta replace retries 0 · direct writes 0)", en)
+        self.assertIn("264.0ms · 2026-12-07T07:44:59.736+09:00 · aaaaaaaa · UserPromptSubmit/append_request · lock 240.0 · "
+                      "save 12.0 · other 12.0 · lock waits 12 · meta.json 45.1KB · turn file 3.2KB · cpu 6.0ms · cause: lock waits", en)
+        self.assertIn("150.5ms · 2026-12-07T07:49:00+09:00 · aaaaaaaa · Stop/answer · write 120.0 · other 30.5 · cause: write phase", en)
+        self.assertIn("141.0ms · 2026-12-07T07:46:00+09:00 · aaaaaaaa · UserPromptSubmit/append_request · no phase record (hook 1.0.0)", en)
+        self.assertIn("hook actions: agent_inject 2, skip_agent 2, agent_bad_id 1, agent_no_transcript 1", en)
+        self.assertIn("agent compactions hook 1.0.0 only logged and skipped (skip_agent): 2 — from 1.1.0 the instruction file is injected.", en)
+        self.assertEqual(measure.REPORT_LANG, "ko")                     # rendering in English leaves no state behind
+        for key, label in measure.PHASES[:4]:
+            self.assertEqual(measure.cause_label(key), label + " 구간")
+
+    def test_c_every_report_string_has_its_english(self):
+        import ast
+        with open(SCRIPT, "rb") as f:
+            tree = ast.parse(f.read().decode("utf-8"))
+        keys = set(n.args[0].value for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                   and n.func.id == "T" and n.args and isinstance(n.args[0], ast.Constant))
+        self.assertGreater(len(keys), 80)
+        self.assertEqual(sorted(k for k in keys if k not in measure.EN), [])
+        labels = set(label for _k, label in measure.PHASES + measure.COUNTERS) | {"%s 구간", "구간 밖(기타)"}
+        self.assertEqual(sorted(k for k in measure.EN if k not in keys | labels), [])          # nothing stale
+        for ko, en in measure.EN.items():
+            self.assertFalse(re.search("[\uac00-\ud7a3]", en), en)
+            self.assertEqual(re.findall(r"%[-0-9.]*[sdgf]", ko), re.findall(r"%[-0-9.]*[sdgf]", en), ko)
+        with tempfile.TemporaryDirectory() as d:
+            cp = run_measure("--projects", os.path.join(d, "none"), "--ctx-dir", os.path.join(d, "ctx"), "--lang", "en")
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            out = cp.stdout.decode("utf-8")
+            self.assertEqual(out.splitlines()[0], "ctx-index real-use measurement")
+            self.assertIn("No transcripts found. Give their location with --projects.", out)
+            self.assertFalse(re.search("[\uac00-\ud7a3]", out), out)
 
     def test_c_slow_calls(self):
         ms = self.ctx["ms"]

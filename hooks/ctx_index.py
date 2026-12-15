@@ -8,6 +8,10 @@ Registered for three hook events (tools/install_hook.py writes the registration)
   Stop                    append the final answer verbatim to that turn's file
   SessionStart[compact]   print a table of contents of the stored turns as additionalContext
 
+Output is Korean by default; "--lang=en" after the hook path makes everything the hook writes for a reader
+English: the index, the section names of new turn files, the agent pointer (docs/phase6-report.md). Turn files
+of either language are read back alike.
+
 Input from a subagent (it carries agent_id) is neither recorded nor indexed. The one exception
 is the subagent's own compaction (SessionStart, source "compact"): the text of the first
 instruction that agent was given is copied once from its transcript into agents/, and only a
@@ -44,7 +48,7 @@ import re
 import sys
 import time
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ----------------------------------------------------------------------------- tunables
 MAX_CONTEXT_CHARS = 6000          # cap on hookSpecificOutput.additionalContext
@@ -90,6 +94,53 @@ SEC_REQUEST_RECOVERED = "요청 (트랜스크립트에서 복원)"
 SEC_REQUEST_EXTRA = "추가 요청 (작업 중 입력)"
 SEC_ANSWER = "답변"
 SEC_ANSWER_MORE = "답변 (이어짐 %d)"
+
+# English counterparts of the two fixed sentences (approved 2026-12-15, docs/phase6-report.md section 2).
+HEADER_EN = ("Below is a list of the turns in this session. It is not a summary of their results and may be incomplete. "
+             "If you need details, read the matching turn file in the directory below.")
+AGENT_HEADER_EN = ("The file below holds only the original text of the task instructions this agent first received. "
+                   "If you need details of the instructions that the compaction summary lacks, read this file before the full transcript.")
+
+# Everything the hook writes for a reader, per output language. "ko" is the default and is what every
+# version before 1.2.0 wrote; "en" is chosen with --lang=en after the hook path in the registered command.
+LANGS = ("ko", "en")
+TEXTS = {
+    "ko": {"header": HEADER, "agent_header": AGENT_HEADER,
+           "dir": "디렉터리: %s (턴 %d개)", "dir1": "디렉터리: %s (턴 %d개)",
+           "format": "형식: 파일 크기 | 요청 → 답변", "fold_note": " · '접힘'은 미리보기만 생략한 구간이며 파일은 그대로 있음",
+           "fold1": "%04d.md %s (접힘)", "fold": "%04d.md~%04d.md %s (%d턴 접힘)", "file": "파일: %s (%s)",
+           "no_answer": NO_ANSWER, "in_flight": IN_FLIGHT, "no_request": NO_REQUEST, "empty_request": EMPTY_REQUEST,
+           "no_text": NO_TEXT, "task_note": TASK_NOTE,
+           "sec_request": SEC_REQUEST, "sec_request_recovered": SEC_REQUEST_RECOVERED,
+           "sec_request_extra": SEC_REQUEST_EXTRA, "sec_answer": SEC_ANSWER, "sec_answer_more": SEC_ANSWER_MORE},
+    "en": {"header": HEADER_EN, "agent_header": AGENT_HEADER_EN,
+           "dir": "Directory: %s (%d turns)", "dir1": "Directory: %s (%d turn)",
+           "format": "Format: file size | request → answer",
+           "fold_note": " · 'folded' marks runs whose previews are left out; the files are still there",
+           "fold1": "%04d.md %s (folded)", "fold": "%04d.md~%04d.md %s (%d turns folded)", "file": "File: %s (%s)",
+           "no_answer": "(no answer/interrupted)", "in_flight": "(in progress)", "no_request": "(request not recorded)",
+           "empty_request": "(empty request)", "no_text": "(no text)", "task_note": "[task notification]",
+           "sec_request": "Request", "sec_request_recovered": "Request (recovered from the transcript)",
+           "sec_request_extra": "Additional request (typed during work)", "sec_answer": "Answer",
+           "sec_answer_more": "Answer (continued %d)"},
+}
+# Section names a turn file or an agent file may carry, mapped to the name parse_turn_file() reports (the
+# Korean one, whatever language wrote the file), so that a session whose language changed reads back whole.
+_SECTION_NAMES = {"추가 요청": "추가 요청", "요청": SEC_REQUEST, "답변": SEC_ANSWER,
+                  "Additional request": "추가 요청", "Request": SEC_REQUEST, "Answer": SEC_ANSWER}
+
+
+def text_of(lang, key):
+    return TEXTS[lang if lang in TEXTS else "ko"][key]
+
+
+def lang_from_argv(args):
+    """The output language named by a --lang=<code> argument; "ko" when there is none or it is unknown."""
+    for a in args:
+        if isinstance(a, str) and a.startswith("--lang="):
+            v = a[len("--lang="):].strip().lower()
+            return v if v in LANGS else "ko"
+    return "ko"
 
 
 # ----------------------------------------------------------------------------- small utils
@@ -265,11 +316,12 @@ def cut(s, n):
     return s if len(s) <= n else s[:max(0, n - 1)].rstrip() + "…"
 
 
-def request_preview(text):
+def request_preview(text, lang="ko"):
     t = text.lstrip()
     if t.startswith("<task-notification>"):
         m = re.search(r"<summary>(.*?)</summary>", t[:PREVIEW_SCAN_CHARS], re.S)
-        note = (TASK_NOTE + " " + clean_inline(m.group(1)[:PREVIEW_LINE_CHARS])) if m else TASK_NOTE
+        mark = text_of(lang, "task_note")
+        note = (mark + " " + clean_inline(m.group(1)[:PREVIEW_LINE_CHARS])) if m else mark
         return cut(note, STORED_PREVIEW_CHARS)
     if t.startswith("<bash-input>"):
         m = re.match(r"<bash-input>(.*?)</bash-input>", t[:PREVIEW_SCAN_CHARS], re.S)
@@ -329,7 +381,7 @@ def is_builtin_command(prompt):
 
 # ----------------------------------------------------------------------------- storage
 _TURN_FILE = re.compile(r"^(\d{4,})\.md$")
-_SECTION = re.compile(("\n## ◇ (추가 요청|요청|답변)([^\n]*)\n\n").encode("utf-8"))
+_SECTION = re.compile(("\n## ◇ (추가 요청|요청|답변|Additional request|Request|Answer)([^\n]*)\n\n").encode("utf-8"))
 _SECTION_SIZE = re.compile((" · (\\d{1,12})B$").encode("utf-8"))
 _SECTION_TS = re.compile((" · (\\d{4}-\\d\\d-\\d\\dT[0-9:.+-]+)").encode("utf-8"))
 _HEADER_PID = re.compile(rb"\| prompt ([0-9A-Za-z_.:-]{1,80}) -->")
@@ -356,7 +408,8 @@ def norm_turn(t):
 
 
 def parse_turn_file(data):
-    """Split the bytes of a turn file into (prompt id or None, [(label, timestamp, body bytes)]).
+    """Split the bytes of a turn file into (prompt id or None, [(label, timestamp, body bytes)]). The label
+    is the section's Korean base name ("요청", "추가 요청" or "답변") whichever language wrote it.
 
     append() writes every section as "\\n## <mark> <label> · <time> · <N>B\\n\\n" + body + "\\n".
     The byte count makes the split exact even when a body itself contains lines that look
@@ -387,7 +440,7 @@ def parse_turn_file(data):
             if end > start and data[end - 1:end] == b"\n":
                 end -= 1
         mt = _SECTION_TS.search(m.group(2))
-        sections.append((m.group(1).decode("utf-8"), mt.group(1).decode("ascii") if mt else "", data[start:end]))
+        sections.append((_SECTION_NAMES[m.group(1).decode("utf-8")], mt.group(1).decode("ascii") if mt else "", data[start:end]))
         pos = end
     return pid, sections
 
@@ -430,8 +483,9 @@ class Store(object):
     `ph` collects per-phase timings and wait counts for events.jsonl (see _lap); by default the
     store keeps them to itself."""
 
-    def __init__(self, sid, ph=None):
+    def __init__(self, sid, ph=None, lang="ko"):
         self.sid = sid
+        self.lang = lang
         self.ph = {} if ph is None else ph
         self.dir = os.path.join(base_dir(), sid)
         self.turns_dir = os.path.join(self.dir, "turns")
@@ -568,7 +622,7 @@ class Store(object):
         anss = [s[2].decode("utf-8", "replace") for s in sections if s[0] == SEC_ANSWER]
         return {"n": n, "pid": pid, "status": "done" if anss else "open",
                 "t0": sections[0][1] if sections else "", "t1": sections[-1][1] if sections else "",
-                "req": request_preview(reqs[0]) if reqs else "", "ans": answer_preview(anss[0]) if anss else "",
+                "req": request_preview(reqs[0], self.lang) if reqs else "", "ans": answer_preview(anss[0]) if anss else "",
                 "nreq": len(reqs), "nans": len(anss), "bytes": sum(len(s[2]) for s in sections),
                 "ah": sha(anss[-1]) if anss and anss[-1].strip() else None, "kind": "rebuilt"}
 
@@ -791,34 +845,34 @@ def fmt_size(b):
     return "%.1fKB" % (max(b / 1024.0, 0.1) if b > 0 else 0.0)
 
 
-def turn_line(t, rn, an, inflight_pid):
+def turn_line(t, rn, an, inflight_pid, lang="ko"):
     """One index line: file name and size only, then the request and answer previews."""
     if t.get("req"):
         suf = " (+%d)" % (t["nreq"] - 1) if t.get("nreq", 1) > 1 else ""
         req = cut(t["req"], rn - len(suf)) + suf
     else:
-        req = EMPTY_REQUEST if t.get("nreq", 0) else NO_REQUEST
+        req = text_of(lang, "empty_request" if t.get("nreq", 0) else "no_request")
     if t.get("nans", 0) > 0:
         suf = " (+%d)" % (t["nans"] - 1) if t["nans"] > 1 else ""
-        ans = cut(t.get("ans") or NO_TEXT, an - len(suf)) + suf
+        ans = cut(t.get("ans") or text_of(lang, "no_text"), an - len(suf)) + suf
     elif inflight_pid and t.get("pid") == inflight_pid:
-        ans = IN_FLIGHT
+        ans = text_of(lang, "in_flight")
     else:
-        ans = NO_ANSWER
+        ans = text_of(lang, "no_answer")
     return "%04d.md %s | %s → %s" % (t["n"], fmt_size(t.get("bytes", 0)), req, ans)
 
 
-def fold_line(group):
+def fold_line(group, lang="ko"):
     size = fmt_size(sum(t.get("bytes", 0) for t in group))
     if len(group) == 1:
-        return "%04d.md %s (접힘)" % (group[0]["n"], size)
-    return "%04d.md~%04d.md %s (%d턴 접힘)" % (group[0]["n"], group[-1]["n"], size, len(group))
+        return text_of(lang, "fold1") % (group[0]["n"], size)
+    return text_of(lang, "fold") % (group[0]["n"], group[-1]["n"], size, len(group))
 
 
-def build(turns, folded, rn, an, turns_dir, inflight_pid):
+def build(turns, folded, rn, an, turns_dir, inflight_pid, lang="ko"):
     """The index text: fixed header, the directory (absolute path, once) and one line per turn or folded run."""
-    head = [HEADER, "디렉터리: %s (턴 %d개)" % (turns_dir, len(turns)),
-            "형식: 파일 크기 | 요청 → 답변" + (" · '접힘'은 미리보기만 생략한 구간이며 파일은 그대로 있음" if folded else "")]
+    head = [text_of(lang, "header"), text_of(lang, "dir1" if len(turns) == 1 else "dir") % (turns_dir, len(turns)),
+            text_of(lang, "format") + (text_of(lang, "fold_note") if folded else "")]
     body = []
     i = 0
     while i < len(turns):
@@ -826,10 +880,10 @@ def build(turns, folded, rn, an, turns_dir, inflight_pid):
             j = i
             while j + 1 < len(turns) and turns[j + 1]["n"] in folded:
                 j += 1
-            body.append(fold_line(turns[i:j + 1]))
+            body.append(fold_line(turns[i:j + 1], lang))
             i = j + 1
         else:
-            body.append(turn_line(turns[i], rn, an, inflight_pid))
+            body.append(turn_line(turns[i], rn, an, inflight_pid, lang))
             i += 1
     return "\n".join(head + body)
 
@@ -840,7 +894,7 @@ def hard_cut(text, limit):
     return text
 
 
-def render_index(turns, prev, turns_dir, inflight_pid=None, limit=None, minimal=None):
+def render_index(turns, prev, turns_dir, inflight_pid=None, limit=None, minimal=None, lang="ko"):
     """(index text, info). The text never exceeds `limit` UTF-16 code units.
 
     Folding happens only when the full index does not fit, one stage at a time:
@@ -862,7 +916,7 @@ def render_index(turns, prev, turns_dir, inflight_pid=None, limit=None, minimal=
     folded = set()
 
     def mk(extra=()):
-        return build(turns, folded | set(extra), rn, an, turns_dir, inflight_pid)
+        return build(turns, folded | set(extra), rn, an, turns_dir, inflight_pid, lang)
 
     def done(text, stage):
         if ulen(text) > limit:                # cannot happen for stages 1-2c; kept as the last line of defence
@@ -945,7 +999,7 @@ _AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")     # fullmatch only: "$" would 
 _USER_ROW = re.compile(rb'"type"\s*:\s*"user"')
 _BOUNDARY_ROW = re.compile(rb'"subtype"\s*:\s*"compact_boundary"')
 _FORK_MARK_B = AGENT_FORK_MARK.encode("ascii")
-_SEC_REQUEST_B = SEC_REQUEST.encode("utf-8")
+_SEC_REQUEST_B = (SEC_REQUEST.encode("utf-8"), b"Request")     # an agent file's section name, either language
 AGENT_FILE_MAX = 2 * AGENT_SCAN_BYTES                # an agent file larger than this is not read back
 
 
@@ -1115,7 +1169,7 @@ def first_instruction(path, aid, fork=False):
     return (texts, None) if texts else (None, "empty")
 
 
-def agent_preview(text):
+def agent_preview(text, lang="ko"):
     """Preview of an instruction without the frame the CLI put around it: a fork's boilerplate, or
     the header line of a Workflow task."""
     t = text
@@ -1133,16 +1187,16 @@ def agent_preview(text):
             k += 1
         if k:
             t = "\n".join(lines[k:])
-    return cut(request_preview(t), REQ_PREVIEW_CHARS)
+    return cut(request_preview(t, lang), REQ_PREVIEW_CHARS)
 
 
-def agent_pointer(path, nbytes, preview):
+def agent_pointer(path, nbytes, preview, lang="ko"):
     """The injected text: AGENT_HEADER and one line with the file's path, size and preview. The
     preview goes first when space is short; None when even the bare line would not fit - the path
     is never cut, a cut path would point nowhere."""
-    line = "파일: %s (%s)" % (path, fmt_size(nbytes))
+    line = text_of(lang, "file") % (path, fmt_size(nbytes))
     for tail in ((" | " + preview) if preview else "", ""):
-        text = AGENT_HEADER + "\n" + line + tail
+        text = text_of(lang, "agent_header") + "\n" + line + tail
         if ulen(text) <= MAX_CONTEXT_CHARS:
             return text
     return None
@@ -1153,10 +1207,10 @@ def _agent_type(v):
     return re.sub(r"[^0-9A-Za-z_.:@+-]", "_", v)[:80] if isinstance(v, str) and v else "-"
 
 
-def agent_file_bytes(aid, sid, atype, bodies):
+def agent_file_bytes(aid, sid, atype, bodies, lang="ko"):
     ts = now_iso()
     head = "<!-- ctx-index | agent %s | session %s | type %s -->\n" % (aid, sid, atype)
-    return head.encode("utf-8") + b"".join(section_bytes(SEC_REQUEST, ts, b) for b in bodies)
+    return head.encode("utf-8") + b"".join(section_bytes(text_of(lang, "sec_request"), ts, b) for b in bodies)
 
 
 def agent_sections(data, aid):
@@ -1169,7 +1223,7 @@ def agent_sections(data, aid):
     bodies, pos = [], len(head)
     while pos < len(data):
         m = _SECTION.match(data, pos)
-        ms = _SECTION_SIZE.search(m.group(2)) if m and m.group(1) == _SEC_REQUEST_B else None
+        ms = _SECTION_SIZE.search(m.group(2)) if m and m.group(1) in _SEC_REQUEST_B else None
         if ms is None:
             return None
         end = m.end() + int(ms.group(1))
@@ -1215,14 +1269,15 @@ def on_prompt(p, info):
     if not isinstance(p.get("prompt"), str):
         log_error("schema", "UserPromptSubmit without a string 'prompt' (type %s); recorded what could be read"
                   % type(p.get("prompt")).__name__, sid)
-    with Store(sid, ph) as st:
+    lang = info.get("lang", "ko")
+    with Store(sid, ph, lang) as st:
         meta = st.load()
         last = meta["turns"][-1] if meta["turns"] else None
         if pid and last is not None and last.get("pid") == pid:
-            st.append(last, SEC_REQUEST_EXTRA, prompt)        # typed while that turn was running
+            st.append(last, text_of(lang, "sec_request_extra"), prompt)        # typed while that turn was running
             last["nreq"] = last.get("nreq", 0) + 1
             if not last.get("req"):
-                last["req"] = request_preview(prompt)
+                last["req"] = request_preview(prompt, lang)
             t, act = last, "append_request"
         else:
             # A fresh prompt is not in the transcript yet when this hook runs (verified on 2.1.332).
@@ -1231,16 +1286,16 @@ def on_prompt(p, info):
             running = _timed(ph, "txr", prompt_request, tp, pid, meta.get("tx")) if pid else ""
             if running.strip() and running.strip() != prompt.strip():
                 t, act = st.new_turn(meta, pid, "recovered"), "recovered_turn"
-                st.append(t, SEC_REQUEST_RECOVERED, running)
-                t["req"] = request_preview(running)
-                st.append(t, SEC_REQUEST_EXTRA, prompt)
+                st.append(t, text_of(lang, "sec_request_recovered"), running)
+                t["req"] = request_preview(running, lang)
+                st.append(t, text_of(lang, "sec_request_extra"), prompt)
                 t["nreq"] = 2
             else:
                 kind = "auto" if prompt.lstrip().startswith("<task-notification>") else "user"
                 t, act = st.new_turn(meta, pid, kind), "new_turn"
-                st.append(t, SEC_REQUEST, prompt)
+                st.append(t, text_of(lang, "sec_request"), prompt)
                 t["nreq"] = 1
-                t["req"] = request_preview(prompt)
+                t["req"] = request_preview(prompt, lang)
         meta["tx"] = _timed(ph, "txr", tx_size, tp) or meta.get("tx")
         st.save(meta)
     info.update(act=act, turn=t["n"], kind=t.get("kind"))
@@ -1256,7 +1311,8 @@ def on_stop(p, info):
         answer = last_assistant_text(_timed(ph, "txr", tail_entries, tp), pid)
         src = "transcript" if answer.strip() else "none"
     info.update(src=src, chars=len(answer))
-    with Store(session_of(p), ph) as st:
+    lang = info.get("lang", "ko")
+    with Store(session_of(p), ph, lang) as st:
         meta = st.load()
         turns = meta["turns"]
         target = None
@@ -1280,12 +1336,12 @@ def on_stop(p, info):
                 return
             target, act = st.new_turn(meta, pid, "orphan"), "orphan_turn"
             if req.strip():
-                st.append(target, SEC_REQUEST_RECOVERED, req)
+                st.append(target, text_of(lang, "sec_request_recovered"), req)
                 target["nreq"] = 1
-                target["req"] = request_preview(req)
+                target["req"] = request_preview(req, lang)
         if h and h != target.get("ah"):
             n = target.get("nans", 0) + 1
-            st.append(target, SEC_ANSWER if n == 1 else SEC_ANSWER_MORE % n, answer)
+            st.append(target, text_of(lang, "sec_answer") if n == 1 else text_of(lang, "sec_answer_more") % n, answer)
             target["nans"] = n
             target["ah"] = h
             meta["last_ans"] = h
@@ -1313,12 +1369,13 @@ def on_session_start(p, info):
         return None
     pid = pid_of(p)
     ph = info.setdefault("ph", {})
-    with Store(session_of(p), ph) as st:
+    lang = info.get("lang", "ko")
+    with Store(session_of(p), ph, lang) as st:
         meta = st.load()
         added = st.reconcile(meta)
         turns = meta["turns"]
         prev = st.last_compaction()                                   # 1) previous boundary first
-        text, r = _timed(ph, "render", render_index, turns, prev, st.turns_dir, pid)   # 2) render
+        text, r = _timed(ph, "render", render_index, turns, prev, st.turns_dir, pid, None, None, lang)   # 2) render
         if ulen(text) > MAX_CONTEXT_CHARS:
             text = hard_cut(text, MAX_CONTEXT_CHARS)
         # The snapshot and the boundary are bookkeeping: a failure there (a file locked by an editor,
@@ -1379,10 +1436,11 @@ def on_agent_compact(p, info):
             info.update(act="agent_no_instruction", why=why)
             return None
         bodies = [t.encode("utf-8") for t in texts]
-        data = agent_file_bytes(aid, sid, atype, bodies)
+        data = agent_file_bytes(aid, sid, atype, bodies, info.get("lang", "ko"))
     else:
         info["afile"] = "existing"
-    text = agent_pointer(path, sum(len(b) for b in bodies), agent_preview(bodies[-1].decode("utf-8", "replace")))
+    lang = info.get("lang", "ko")
+    text = agent_pointer(path, sum(len(b) for b in bodies), agent_preview(bodies[-1].decode("utf-8", "replace"), lang), lang)
     if text is None:
         info.update(act="agent_too_long", why="cap")
         return None
@@ -1473,6 +1531,8 @@ def log_event(p, info, ms):
                   "aid", "atype", "afile", "layout", "why"):
             if info.get(k) is not None:
                 rec[k] = info[k]
+        if info.get("lang") not in (None, "ko"):
+            rec["lang"] = info["lang"]
         if ev == "Stop":
             rec["sha"] = p.get("stop_hook_active") is True
         if p.get("agent_id"):
@@ -1489,10 +1549,11 @@ def log_event(p, info, ms):
         pass
 
 
-def handle(p):
-    """Process one hook payload (a dict). Returns the text for stdout, or None for no output."""
+def handle(p, lang="ko"):
+    """Process one hook payload (a dict) with output language `lang` (LANGS). Returns the text for stdout, or
+    None for no output."""
     t0 = time.perf_counter()
-    info = {"act": None, "ph": {}, "_w0": time.time(), "_c0": _cpu()}
+    info = {"act": None, "ph": {}, "_w0": time.time(), "_c0": _cpu(), "lang": lang if lang in LANGS else "ko"}
     try:
         return dispatch(p, info)
     except BaseException as e:
@@ -1526,7 +1587,7 @@ def main():
             raise ValueError("hook input is not a JSON object (%s)" % type(payload).__name__)
         if lossy:
             log_error("stdin", "hook input was not valid UTF-8; undecodable bytes were replaced", session_of(payload))
-        out = handle(payload)
+        out = handle(payload, lang_from_argv(sys.argv[1:]))
     except BaseException:
         try:
             import traceback

@@ -883,5 +883,117 @@ class Entries(unittest.TestCase):
         self.assertEqual(inst.POWERSHELL_ARGS, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"])
 
 
+HANGUL = re.compile("[\uac00-\ud7a3]")
+
+
+class EnglishOption(InstallCase):
+    """Phase 6: --lang en registers the hook with --lang=en after its path and speaks English; a run
+    without --lang keeps the language of the existing registration."""
+
+    def target(self):
+        return os.path.join(self.cfg, "hooks", "ctx_index.py")
+
+    def test_i_lang_en_registers_the_argument_after_the_hook_path(self):
+        cp = self.cli("--lang", "en")
+        self.assertEqual((cp.returncode, cp.stderr), (0, b""), cp.text)
+        for event, _m, h in ours(self.load()):
+            self.assertEqual(h["args"], ["-I", "-c", inst.LAUNCHER, self.target(), "--lang=en"], event)
+            self.assertEqual(inst.lang_of(h), "en")
+        self.assertIn("Output language: English (--lang=en)", cp.text)
+        self.assertIn("Self-test: passed — exit code 0, 0 bytes on stdout, request stored verbatim in a turn file", cp.text)
+        self.assertIn("Bytecode cache: ctx_index.%s.pyc (matches the hook file)" % sys.implementation.cache_tag, cp.text)
+        self.assertEqual([line for line in cp.text.splitlines() if HANGUL.search(line)], [])
+        cp = self.cli("--status")
+        self.assertEqual(cp.returncode, 0, cp.text)
+        self.assertIn("  Output language: English (--lang=en)", cp.text)
+        self.assertIn("same as the repository's hook", cp.text)
+        self.assertEqual([line for line in cp.text.splitlines() if HANGUL.search(line)], [])
+
+    def test_i_a_run_without_lang_keeps_the_registered_language(self):
+        self.cli("--lang", "en")
+        before = self.read()
+        cp = self.cli()
+        self.assertIn("Nothing changed.", cp.text)
+        self.assertEqual(self.read(), before)
+        cp = self.cli("--lang", "ko")
+        self.assertEqual(cp.returncode, 0, cp.text)
+        self.assertIn("출력 언어: 한국어", cp.text)
+        self.assertIn("UserPromptSubmit: 기존 ctx-index 등록을 갱신", cp.text)
+        for _e, _m, h in ours(self.load()):
+            self.assertEqual(h["args"], ["-I", "-c", inst.LAUNCHER, self.target()])         # exactly what 1.1.0 wrote
+        self.assertIn("  출력 언어: 한국어", self.cli("--status").text)
+        cp = self.cli("--uninstall", "--lang", "en")
+        self.assertIn("Removed: ", cp.text)
+        self.assertEqual(self.load(), {})
+
+    def test_i_entries_per_form(self):
+        py, hook = os.path.join(self.root, "py thon", "python.exe"), os.path.join(self.root, "ho'ok", "ctx_index.py")
+        for form in ("exec", "bash", "powershell"):
+            ko, en = inst.hook_entry(py, hook, form, 15), inst.hook_entry(py, hook, form, 15, "en")
+            self.assertEqual(inst.hook_entry(py, hook, form, 15, "ko"), ko)
+            if form == "exec":
+                self.assertEqual(en["args"], ko["args"] + ["--lang=en"])
+                self.assertEqual(en["command"], ko["command"])
+            else:
+                self.assertEqual(en["command"], ko["command"] + " --lang=en")
+            self.assertEqual(inst.hook_paths(en), inst.hook_paths(ko), form)
+            self.assertTrue(inst.hook_paths(ko) and inst.is_ours(en))
+            self.assertEqual((inst.lang_of(ko), inst.lang_of(en)), ("ko", "en"))
+            self.assertEqual(inst.launcher_of(en), "current")
+        self.assertEqual(inst.lang_of({"command": "python3 /x/ctx_index.py --lang=fr"}), "ko")
+        self.assertEqual(inst.lang_of({"command": 5}), "ko")
+
+    def check_registered(self, form):
+        cp = self.cli("--lang", "en", "--form", form)
+        self.assertEqual(cp.returncode, 0, cp.text)
+        self.assertIn("Self-test: passed", cp.text)
+        base = os.path.join(self.root, "ctx-" + form)
+        def run(payload):
+            (h,) = [h for e, _m, h in ours(self.load()) if e == payload["hook_event_name"]]
+            return subprocess.run(inst.command_line(h, form), input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, CTX_INDEX_DIR=base),
+                                  cwd=self.root, timeout=120)
+        for payload in (S.ups("Run through the registered command 🙂", "p1"), S.stop("Its answer.", "p1")):
+            cp = run(payload)
+            self.assertEqual((cp.returncode, cp.stdout), (0, b""), cp.stderr)
+        cp = run(S.session_start())
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        text = S.context_of(cp.stdout.strip())
+        self.assertTrue(text.startswith(S.ci.HEADER_EN + "\nDirectory: "), text[:200])
+        self.assertIn("0001.md 0.1KB | Run through the registered command 🙂 → Its answer.", text)
+        with open(os.path.join(base, S.SID, "turns", "0001.md"), "rb") as f:
+            self.assertIn("\n## ◇ Request · ".encode("utf-8"), f.read())
+
+    def test_i_registered_english_command_exec(self):
+        self.check_registered("exec")
+
+    @unittest.skipUnless(inst.find_bash(), "bash (Git Bash on Windows) is not available")
+    def test_i_registered_english_command_bash(self):
+        self.check_registered("bash")
+
+    @unittest.skipUnless(inst.find_powershell(), "PowerShell is not available")
+    def test_i_registered_english_command_powershell(self):
+        self.check_registered("powershell")
+
+    def test_i_self_test_fails_when_the_hook_ignores_the_language(self):
+        """A hook from before 1.2.0 runs fine with --lang=en but writes Korean: the self-test must say so and
+        leave the settings alone, instead of registering an English mode that is not there."""
+        with open(S.HOOK, "rb") as f:
+            src = f.read()
+        old = os.path.join(self.root, "old", "ctx_index.py")
+        os.makedirs(os.path.dirname(old))
+        with open(old, "wb") as f:
+            f.write(src.replace(b"def lang_from_argv(args):", b"def lang_from_argv(args):\n    return 'ko'\n\n\ndef _was(args):", 1))
+        self.write({"model": "x"})
+        before = self.read()
+        cp = self.cli("--lang", "en", "--hook", old)
+        self.assertEqual(cp.returncode, 1, cp.text)
+        self.assertIn("Self-test: failed — The turn file's section names are not in English (--lang=en)", cp.text)
+        self.assertEqual(self.read(), before)
+        cp = self.cli("--hook", old)                                    # the same hook in Korean is fine
+        self.assertEqual(cp.returncode, 0, cp.text)
+        self.assertIn("실행 점검: 통과", cp.text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

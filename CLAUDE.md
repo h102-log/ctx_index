@@ -6,12 +6,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `ctx-index`는 Claude Code 훅입니다. 턴마다 요청 · 답변 원문을 훅이 `~/.claude/ctx-index/<session_id>/`에 자동으로 저장하고, 컨텍스트 압축 직후에 그 **목차만** 주입해서 과거 턴의 존재와 원문 세부를 싼 비용으로 되찾게 합니다.
 
-작업 절차 ① 스키마 확인 → ② 구현 계획 → ③ lab 사전 시뮬레이션 → [승인 게이트] → ④ 구현을 마쳤고, 실사용 측정(`lab/ctxeval/`) 뒤 ⑤ 1단계 개선(측정 스크립트 보정, 서브에이전트 압축 때 처음 받은 지시 안내, 느린 호출의 구간 기록 — 훅 1.1.0)까지 끝났고, 이어서 ⑤ 보고서 10절 1번의 제안대로 설치 도우미가 등록하는 명령이 바이트코드 캐시를 쓰게 했습니다. **남은 것은 Windows 11 실기 검증과 1.1.0의 실사용 측정입니다.**
+작업 절차 ① 스키마 확인 → ② 구현 계획 → ③ lab 사전 시뮬레이션 → [승인 게이트] → ④ 구현을 마쳤고, 실사용 측정(`lab/ctxeval/`) 뒤 ⑤ 1단계 개선(측정 스크립트 보정, 서브에이전트 압축 때 처음 받은 지시 안내, 느린 호출의 구간 기록 — 훅 1.1.0)까지 끝났고, 이어서 ⑤ 보고서 10절 1번의 제안대로 설치 도우미가 등록하는 명령이 바이트코드 캐시를 쓰게 했습니다. 공개 뒤에는 ⑥ 영어 모드(등록 명령의 `--lang=en`, 훅 1.2.0)를 넣었습니다. **남은 것은 영어 모드를 실제 Claude Code 세션에서 써 보는 일, 1.1.0 이후 버전의 실사용 측정, macOS 확인입니다.**
 
 - 산출물은 `hooks/ctx_index.py`(훅 본체), `tools/install_hook.py`(설치 도우미), `tools/ctx_index_measure.py`(측정 스크립트), `tests/`(테스트 스위트)입니다.
 - `docs/phase3-report.md`는 설계의 기준 문서입니다: 과제 명세와 보완 필수 사항(0절), 실측 이벤트 스키마(2절 · 부록 A), 역제안 A1~A7 · B항(6절). A1~A7과 B항은 모두 승인되어 적용했습니다(A3는 "같은 구간 안에서 필요한 만큼만").
 - `docs/phase4-report.md`는 ④의 결과입니다: 명세에 없어 정한 것(2절), 명세 항목과 테스트의 대응 표(3절), 검증 결과(4절), 미검증 항목(5절), 구현하지 않고 남긴 역제안(6절).
 - `docs/phase5-report.md`는 ⑤의 결과입니다: 사용자 답변 원문과 승인된 계획에서 달라진 점(1절), 보완 필수 사항 2의 변경과 두 번째 고정 문구(2절), 설계(4절), 실제 CLI 2.1.337의 lab 근거(5절), 명세 항목과 테스트의 대응 표(6절), 검증 결과(7절), 미검증 항목(9절), 구현하지 않고 남긴 역제안(10절), 그 가운데 승인되어 적용한 바이트코드 캐시(13절).
+- `docs/phase6-report.md`는 ⑥의 결과입니다: 요청 · 질문 · 답변 원문(1절), 승인된 영어 고정 문구 두 개(2절), 설계(3절), 명세 항목과 테스트의 대응 표(4절), 검증 결과(5절), 미검증 항목(6절), 구현하지 않고 남긴 것(7절).
 - `lab/`은 검증 자료이지 산출물이 아닙니다. `lab/proto/ctx_proto.py`는 설계 검증용 프로토타입이며 고치지 않습니다(테스트가 최종 훅과 결과를 비교합니다). `lab/captures/`는 근거 자료이므로 내용을 바꾸지 않습니다.
 - `lab/ctxeval/`은 Windows PC에서 한 A/B 평가(훅 끔 · 켬)의 기록을 그 PC의 폴더 그대로 옮긴 것입니다. 사용자 이름과, 공개하면서 실제 업무 프로젝트 · 시스템 이름(`proj-a`~`proj-d`, `<시스템>`, `<도구>`. 그 README 머리의 안내)만 가렸고, 나머지는 `.gitattributes`로 줄바꿈 변환을 꺼서 바이트 그대로 두었습니다. 근거 자료이므로 고치지 않습니다. 그 README가 저장소에 커밋하지 않는다고 적은 `out/` · `runs/` · `results-*.md`는 요청에 따라 함께 넣었고 금지 표현 검사를 통과했으므로 지우지 않습니다.
 - 명세(③ 보고서 0절, ⑤ 보고서 2.2절의 변경), 승인된 A1~A7, B항, ⑤에서 승인된 계획 밖에서 동작이나 범위를 바꾸는 변경은 구현하지 않고 제안으로 남깁니다.
@@ -21,7 +22,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 빌드 · 린터 · 패키지 의존성이 없습니다(Python 표준 라이브러리만 사용). 테스트는 `unittest`입니다.
 
 ```bash
-python3 -m unittest discover -s tests                 # 전체 302개, 약 1분 30초
+python3 -m unittest discover -s tests                 # 전체 324개, Linux에서 약 1분 30초
 python3 -m unittest discover -s tests -k Folding      # 이름으로 고르기(클래스나 메서드 이름의 일부)
 python3 -m unittest tests.test_ctx_index.Folding.test_a7_header_lines   # 테스트 하나
 python3.12 -m unittest discover -s tests              # 대상 버전인 3.12로도 돌립니다
@@ -73,7 +74,7 @@ python3 -c "import subprocess,sys; w=chr(0xC815)+chr(0xBCF8); sys.exit(subproces
 5. **원문 무손실 저장, 주입은 목차만.** 턴 파일에는 요청 전문과 최종 답변 원문을, 에이전트 지시 파일에는 지시의 텍스트 부분을 바이트 그대로 남깁니다.
 6. **항상 exit 0.** 어떤 입력 · 예외에서도 훅은 예외를 `errors.jsonl`에 남기고 정상 종료합니다. 스크립트는 `os._exit(0)`으로 끝납니다.
 7. **주입문 6,000자 이하.** `additionalContext`는 항상 상수(6,000자) 이하입니다. 더 엄격한 UTF-16 단위로 잽니다(CLI는 10,000 UTF-16 단위를 넘으면 파일로 빼고 미리보기로 대체).
-8. **고정 머리말.** 목차의 머리말(`HEADER`)은 명세에 고정된 문구이므로 바꾸지 않습니다. 에이전트 안내의 `AGENT_HEADER`는 ⑤에서 승인된 두 번째 고정 문구이며 원문은 ⑤ 보고서 2.1절에 있습니다(테스트가 두 문구의 sha256을 고정합니다). 이 문서에는 그 원문을 적지 않습니다(아래 검증 파이프라인의 lab 주의).
+8. **고정 머리말.** 목차의 머리말(`HEADER`)은 명세에 고정된 문구이므로 바꾸지 않습니다. 에이전트 안내의 `AGENT_HEADER`는 ⑤에서 승인된 두 번째 고정 문구이며 원문은 ⑤ 보고서 2.1절에 있습니다(테스트가 두 문구의 sha256을 고정합니다). 영어 모드의 `HEADER_EN` · `AGENT_HEADER_EN`은 ⑥에서 승인된 영어판 고정 문구이며 원문은 ⑥ 보고서 2절에 있고, 역시 sha256이 고정되어 있습니다. 이 문서에는 네 문구 모두 원문을 적지 않습니다(아래 검증 파이프라인의 lab 주의).
 
 대상 환경은 **Windows 11 · Python 3.12 · Claude Code 2.1.33x**인데 검증은 Linux 컨테이너(2.1.332, ⑤의 에이전트 경로는 2.1.337)에서만 했습니다. 그래서 훅과 도구는 표준 라이브러리만 쓰고, stdin은 `sys.stdin.buffer`로 바이트를 읽어 UTF-8로 디코딩하며, 파일은 바이너리 모드로 쓰고(개행 변환 없음), stdout JSON은 ASCII 이스케이프로 냅니다. 테스트도 추가 설치 없이 Windows에서 돌도록 유지합니다(POSIX 전용 검사는 건너뛰게 표시). **Windows에서 직접 확인하지 못한 동작은 통과로 적지 않고 "미검증"으로 적습니다.**
 
@@ -82,6 +83,8 @@ python3 -c "import subprocess,sys; w=chr(0xC815)+chr(0xBCF8); sys.exit(subproces
 ### 훅 (`hooks/ctx_index.py`)
 
 `main()`이 stdin을 읽어 `handle()`로 넘기고, `dispatch()`가 이벤트별로 `on_prompt`(UserPromptSubmit) / `on_stop`(Stop) / `on_session_start`(SessionStart)를 부릅니다. `agent_id`가 있는 입력(서브에이전트 · fork · Workflow 에이전트)은 맨 먼저 갈라져 기록 · 주입 없이 끝나고(`skip_agent`), 그중 `SessionStart`(source `compact`)만 `on_agent_compact`로 갑니다(아래 에이전트 압축). 상태는 `Store`가 세션 디렉터리에 둡니다(세션별 잠금 파일, `meta.json` 원자적 교체).
+
+**출력 언어**(⑥)는 등록 명령의 훅 경로 뒤 인자 `--lang=en`으로 정합니다. `main()`이 `lang_from_argv()`로 읽어 `handle(payload, lang)`에 넘기고, 핸들러는 `info["lang"]`을 씁니다. 사용자에게 보이는 문구는 모두 `TEXTS` 표에 있고 `text_of(lang, key)`로 꺼냅니다. 인자가 없거나 모르는 값이면 한국어이며, 한국어 출력은 1.1.0과 바이트 단위로 같아야 합니다(`PrototypeParity` · `LabReplay`). `parse_turn_file()`은 두 언어의 섹션 이름을 모두 읽고 한국어 정식 이름(`요청` / `추가 요청` / `답변`)으로 돌려주므로, 언어를 바꿔도 기존 파일을 그대로 읽습니다. 영어 기록의 `events.jsonl` 줄에만 `"lang": "en"`이 붙습니다.
 
 | 파일 | 역할 |
 |---|---|
@@ -117,15 +120,17 @@ python3 -c "import subprocess,sys; w=chr(0xC815)+chr(0xBCF8); sys.exit(subproces
 - 턴 파일의 섹션 머리말에 본문의 바이트 수를 적습니다(`## ◇ 답변 · <시각> · 123B`). 본문에 섹션 머리말처럼 보이는 줄이 있어도(다른 턴 파일을 인용한 답변) `parse_turn_file()`이 정확히 나눕니다.
 - `meta.json`에 없는 턴 파일을 다시 넣는 `reconcile()`(압축 시점, 그리고 `Stop`이 제 턴을 찾지 못했을 때), 손상된 레코드를 고쳐 읽는 `norm_turn()`, 중복 없는 턴 번호를 보장하는 배타적 파일 생성이 있습니다.
 - 한글 조사 앞뒤의 `*강조*`도 미리보기에서 벗깁니다(프로토타입은 ASCII가 아닌 글자가 붙으면 남겼습니다).
+- ⑥의 영어 모드가 있습니다(한국어 출력은 같음).
 
 ### 설치 도우미 (`tools/install_hook.py`)
 
-`settings.json`의 세 이벤트에 훅을 병합 등록합니다(백업, 기존 훅 보존, 재실행 시 변화 없음). 기억할 점은 네 가지입니다.
+`settings.json`의 세 이벤트에 훅을 병합 등록합니다(백업, 기존 훅 보존, 재실행 시 변화 없음). 기억할 점은 다섯 가지입니다.
 
 - 등록 명령은 `<python 절대 경로> -I -c <LAUNCHER> <훅 경로>`입니다. `python <훅 경로>` 형태는 훅 파일이 없을 때 종료 코드 2로 끝나고, Claude Code는 `UserPromptSubmit` 훅의 종료 코드 2를 프롬프트 차단으로 처리합니다(2.1.332 실측 · 바이너리 확인). `LAUNCHER`는 Windows 명령줄 인용에서 망가질 글자(큰따옴표, 역슬래시 등)를 쓰지 않습니다.
 - `LAUNCHER`는 훅을 `importlib.machinery.SourceFileLoader`로 불러와, CPython이 바이트코드를 훅 옆 `__pycache__/ctx_index.<태그>.pyc`에 캐시하게 합니다. CPython은 원본의 수정 시각(초) · 크기로 캐시를 검증하고, 원본이 없으면 캐시를 쓰지 않습니다. 그 경로에서 예외가 나면 이전 실행기처럼 소스를 컴파일하며, 훅 파일이 없으면 여전히 종료 코드 1입니다. 두 줄짜리 try 문은 `chr(10)`으로 만들고 그 안에는 따옴표를 쓰지 않아, bash 형식의 따옴표 치환과 PowerShell 형식의 따옴표 이중화를 그대로 통과합니다. 이전 실행기는 `LEGACY_LAUNCHERS`에 있고, `--status`가 그것으로 된 등록을 알려 줍니다. 같은 초 안에 크기를 유지한 변경은 CPython이 알아채지 못하므로, 복사본을 갱신할 때 새 복사본의 수정 시각을 바뀌기 전 복사본보다 늦은 초로 맞추고(`replace_file`의 `later_than`, 파일 시스템이 허용하는 경우; 갱신과 겹친 호출이 늦게 쓴 캐시나 지우지 못한 캐시도 어긋나게 함) 그 훅의 캐시를 지웁니다(`clear_cache`). 실행 점검 뒤의 캐시 줄은 등록한 Python의 캐시만 보고, `--status`는 현재 실행기로 실행되는 훅 파일에만 캐시 줄을 붙입니다. 근거와 측정, 적대적 검토 결과는 ⑤ 보고서 13절에 있습니다.
 - 기본은 훅을 `<settings 디렉터리>/hooks/ctx_index.py`로 복사해 그 복사본을 등록합니다. 저장소의 브랜치 전환이 실행 중인 세션의 훅을 바꾸지 않게 하기 위해서입니다. 그래서 훅을 고친 뒤에는 설치 도우미를 다시 실행해야 반영됩니다(`--status`가 설치된 훅의 버전, 저장소 훅과 같은지, 바이트코드 캐시의 상태를 보여 줍니다).
 - 등록 전에 그 명령을 임시 디렉터리 상대로 한 번 실행하고(`self_test`), 실패하면 설정을 바꾸지 않습니다. 권한 설정(`permissions`)은 건드리지 않습니다.
+- `--lang {ko,en}`(⑥): `en`이면 등록 명령의 훅 경로 뒤에 `--lang=en`을 붙이고(exec 형식은 `args` 끝, bash · PowerShell은 명령 끝), `ko`면 아무것도 붙이지 않아 1.1.0과 같은 등록을 씁니다. 주지 않으면 기존 등록의 언어(`registered_lang` / `lang_of`), 없으면 `ko`입니다. 메시지도 그 언어로 내며(`L(ko, en)`, `UI_LANG`), 기존 한국어 상수(`CACHE_STATES`, `WHY_NO_CACHE` 등)는 테스트가 쓰므로 그대로 두고 영어판은 `*_EN`에 있습니다. 실행 점검은 턴 파일의 첫 섹션 이름이 고른 언어인지도 확인합니다(`FIRST_SECTION`).
 
 ### 측정 스크립트 (`tools/ctx_index_measure.py`)
 
@@ -135,7 +140,7 @@ python3 -c "import subprocess,sys; w=chr(0xC815)+chr(0xBCF8); sys.exit(subproces
 - `agents`: ctx-index 경로에 `agents` 세그먼트가 있음(에이전트 지시 파일). `~/.claude/agents`의 사용자 에이전트 정의, `AGENTS.md`, `subagents/`는 해당하지 않습니다.
 - `ctx_other`: ctx-index 경로이지만 위 둘이 아님. `transcript`: `.claude/projects`와 `.jsonl`이 함께 있음.
 
-경로 구분자는 `/`와 `\` 모두, 도구 호출 1건을 1회로 세고, 같은 `tool_use` id와 같은 압축 경계 `uuid`는 한 번만 셉니다(fork한 세션은 이력을 복사). 파일의 역할은 `transcript_role()`이 경로로 정합니다: `<세션>/subagents/agent-*.jsonl`(평면), `<세션>/subagents/workflows/<실행>/agent-*.jsonl`(Workflow 에이전트)과 더 깊은 `agent-*.jsonl`은 서브에이전트 트랜스크립트로 별도 열에 세어 부모 세션에 귀속하고, `subagents/` 아래의 그 밖의 JSONL(Workflow의 `journal.jsonl` 등)은 열지 않고 개수만 셉니다. 서브에이전트 쪽 압축 경계는 메인의 "압축(CLI)" 열이 아니라 [5] 에이전트 압축 표에서 훅의 `agent_*` 처리 수 · 지시 파일 수와 나란히 셉니다. [4]는 처리 내용별 시간과 100ms를 넘은 호출의 구간 기록을 요약합니다. `--since` / `--until`은 정해진 형식만 받고(날짜만이면 그날 00:00, 시간대가 없으면 지역 시각), `--exclude`는 이름이 맞는 디렉터리를 건너뛰며 그 안에서만 읽힌 세션을 훅 기록 쪽에서도 뺍니다. `agents/`만 있는 세션 디렉터리도 훅 기록의 세션으로 셉니다. 읽기 전용입니다.
+경로 구분자는 `/`와 `\` 모두, 도구 호출 1건을 1회로 세고, 같은 `tool_use` id와 같은 압축 경계 `uuid`는 한 번만 셉니다(fork한 세션은 이력을 복사). 파일의 역할은 `transcript_role()`이 경로로 정합니다: `<세션>/subagents/agent-*.jsonl`(평면), `<세션>/subagents/workflows/<실행>/agent-*.jsonl`(Workflow 에이전트)과 더 깊은 `agent-*.jsonl`은 서브에이전트 트랜스크립트로 별도 열에 세어 부모 세션에 귀속하고, `subagents/` 아래의 그 밖의 JSONL(Workflow의 `journal.jsonl` 등)은 열지 않고 개수만 셉니다. 서브에이전트 쪽 압축 경계는 메인의 "압축(CLI)" 열이 아니라 [5] 에이전트 압축 표에서 훅의 `agent_*` 처리 수 · 지시 파일 수와 나란히 셉니다. [4]는 처리 내용별 시간과 100ms를 넘은 호출의 구간 기록을 요약합니다. `--since` / `--until`은 정해진 형식만 받고(날짜만이면 그날 00:00, 시간대가 없으면 지역 시각), `--exclude`는 이름이 맞는 디렉터리를 건너뛰며 그 안에서만 읽힌 세션을 훅 기록 쪽에서도 뺍니다. `agents/`만 있는 세션 디렉터리도 훅 기록의 세션으로 셉니다. `--lang en`은 텍스트 보고서를 영어로 냅니다(한국어 문자열을 `T()`로 감싸 `EN` 표에서 찾음, JSON은 언어 무관). 읽기 전용입니다.
 
 ### 검증 파이프라인 (`lab/`)
 

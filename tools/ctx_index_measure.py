@@ -108,6 +108,132 @@ COUNTERS = (("lk", "잠금 대기"), ("lkd", "잠금 생성 거부"), ("rr", "me
             ("rpf", "직접 쓰기"))
 PH_NUMBERS = frozenset([k for k, _l in PHASES + COUNTERS] + ["mb", "tb", "cpu"])
 
+# The text report in English (--lang en): the English of each Korean report string. T() looks a string up here.
+REPORT_LANG = "ko"                       # render_text() sets it for one call
+EN = {
+    "없음": "none",
+    "ctx-index 실사용 측정": "ctx-index real-use measurement",
+    "대상: 트랜스크립트 %s": "Scope: transcripts %s",
+    "      훅 기록 %s%s": "       hook records %s%s",
+    " (없음)": " (missing)",
+    "기간: %s ~ %s": "Period: %s ~ %s",
+    "처음": "start",
+    "지금": "now",
+    "서브에이전트 트랜스크립트 %d개(Workflow 에이전트 %d개 포함)": "%d subagent transcripts (%d of them Workflow agents)",
+    "서브에이전트 트랜스크립트 %d개 (제외함)": "%d subagent transcripts (left out)",
+    "읽은 파일: 메인 트랜스크립트 %d개, %s, 그 밖의 JSONL %d개(읽지 않음) · 세션 %d개":
+        "Files read: %d main transcripts, %s, %d other JSONL files (not read) · %d sessions",
+    "제외: 이름이 %s인 디렉터리 %d개 · 그 안의 메인 트랜스크립트 %d개 · 훅 기록에서 뺀 세션 %d개":
+        "Excluded: %s — %d directories · %d main transcripts in them · %d sessions taken out of the hook records",
+    "[1] 도구 호출의 참조 횟수 (도구 호출 1건을 1회로 셈)": "[1] References in tool calls (one tool call counts once)",
+    "메인": "main",
+    "서브에이전트": "subagent",
+    "합계": "total",
+    "턴 파일 (ctx-index/…/turns/)": "turn files (ctx-index/…/turns/)",
+    "트랜스크립트 (.claude/projects/….jsonl)": "transcripts (.claude/projects/….jsonl)",
+    "ctx-index 기타 (meta.json 등)": "other ctx-index (meta.json etc.)",
+    "에이전트 지시 파일 (ctx-index/…/agents/)": "agent instruction files (ctx-index/…/agents/)",
+    "전체 도구 호출": "all tool calls",
+    "  턴 파일 중 경로에 turns가 없는 호출(**/*.md 같은 와일드카드, ctx-index 폴더를 대상으로 한 Grep): %d회 (메인 %d · 서브에이전트 %d)":
+        "  turn-file calls without turns in the path (wildcards such as **/*.md, Grep over the ctx-index folder): %d (main %d · subagent %d)",
+    "  주입이 있었던 세션 %d개 중 턴 파일을 참조한 세션: %d개": "  sessions that referred to turn files, of the %d sessions with an injection: %d",
+    "[2] 도구별 참조 횟수 (메인 + 서브에이전트)": "[2] References per tool (main + subagent)",
+    "도구": "tool",
+    "턴 파일": "turn files",
+    "트랜스크립트": "transcripts",
+    "ctx-index 기타": "other ctx-index",
+    "에이전트 지시 파일": "agent instruction files",
+    "  (text): 쓰기 도구가 기록하는 본문에만 경로가 나온 호출입니다(문서 편집 등). 조회가 아닙니다.":
+        "  (text): calls where the path appears only in the text a write tool records (editing a document etc.). Not lookups.",
+    "  참조한 도구 호출이 없습니다.": "  no tool call referred to them.",
+    "[3] 세션별": "[3] Per session",
+    "세션": "session",
+    "턴": "turns",
+    "압축(훅)": "compactions (hook)",
+    "압축(CLI)": "compactions (CLI)",
+    "주입": "injections",
+    "턴 파일 참조": "turn-file refs",
+    "참조한 턴 파일": "turn files named",
+    "트랜스크립트 참조": "transcript refs",
+    "오류": "errors",
+    "  압축(훅)은 훅이 기록한 압축 수, 압축(CLI)은 트랜스크립트의 압축 경계 수입니다. 둘이 다르면 훅이 압축을 놓친 것입니다.":
+        "  compactions (hook) is what the hook recorded, compactions (CLI) the compaction boundaries in the transcript. "
+        "If they differ, the hook missed a compaction.",
+    "  해당하는 세션이 없습니다.": "  no such session.",
+    "[4] 훅 기록 (%s)": "[4] Hook records (%s)",
+    "  디렉터리가 없습니다. 훅이 등록되어 실행된 적이 있는지 확인하세요.":
+        "  the directory does not exist. Check that the hook is registered and has run.",
+    "  세션 %d개 · 턴 %d개(파일 %d개) · 저장 원문 %s · 답변 없는 턴 %d개":
+        "  %d sessions · %d turns (%d files) · stored text %s · %d turns without an answer",
+    "  턴 종류: %s": "  turn kinds: %s",
+    "  압축 %d회 · 주입 %d회 · 접기 단계: %s · 접힌 턴 합계 %d개":
+        "  %d compactions · %d injections · folding stages: %s · %d turns folded in all",
+    "  가장 긴 주입문: %d자 (UTF-16 %d단위, 상한 6,000)": "  longest injection: %d chars (%d UTF-16 units, cap 6,000)",
+    "  오류(errors.jsonl): %d건%s": "  errors (errors.jsonl): %d%s",
+    "  훅 호출(events.jsonl): %s": "  hook calls (events.jsonl): %s",
+    "  처리 내용: %s": "  actions: %s",
+    "  답변 출처: %s": "  answer sources: %s",
+    "  agent_id가 있던 훅 입력: %d건": "  hook inputs with an agent_id: %d",
+    "  훅 처리 시간(인터프리터 기동 제외): 중앙값 %.1fms · 95%% %.1fms · 최대 %.1fms (%d회)":
+        "  hook processing time (interpreter start-up excluded): median %.1fms · p95 %.1fms · max %.1fms (%d calls)",
+    "  처리 내용별(호출이 많은 4개): ": "  per action (the 4 most frequent): ",
+    "%s 중앙값 %.1fms 최대 %.1fms (%d회)": "%s median %.1fms max %.1fms (%d calls)",
+    "  훅 버전: %s (세션 %d개)": "  hook version: %s (%d sessions)",
+    "경고: 쓰기 도구가 ctx-index 아래를 대상으로 한 호출 %d건 (모델은 여기에 쓰지 않아야 합니다)":
+        "Warning: %d write-tool calls targeted a path under ctx-index (the model should never write there)",
+    "  - %s %s (세션 %s)": "  - %s %s (session %s)",
+    "여러 파일에 중복으로 들어 있던 도구 호출 %d건은 한 번만 셌습니다(fork한 세션 등).":
+        "%d tool calls found in more than one file were counted once (forked sessions etc.).",
+    "읽지 못한 줄: 트랜스크립트 %d줄, 훅 기록 %d줄 (건너뜀)": "Unreadable lines: %d in transcripts, %d in hook records (skipped)",
+    "열지 못한 파일: %s": "Could not open: %s",
+    "트랜스크립트를 찾지 못했습니다. --projects 로 위치를 지정하세요.": "No transcripts found. Give their location with --projects.",
+    "트랜스크립트가 아닌 JSONL %d개(Workflow 진행 기록 journal.jsonl 등)는 읽지 않았습니다.":
+        "%d JSONL files that are not transcripts (Workflow progress logs such as journal.jsonl) were not read.",
+    "--exclude: 이름이 %s인 디렉터리가 없습니다.": "--exclude: no directory is named %s.",
+    "[참고]": "[Notes]",
+    "  %gms를 넘은 훅 호출: 없음": "  hook calls over %gms: none",
+    "  %gms를 넘은 훅 호출 %d회 · 구간 기록이 있는 호출 %d회(그중 %s)": "  hook calls over %gms: %d · with a phase record: %d (of them %s)",
+    "%s %d회": "%s %d",
+    "  가장 느린 호출:": "  slowest calls:",
+    "시각 없음": "no time",
+    "구간 기록 없음(훅 1.0.0)": "no phase record (hook 1.0.0)",
+    "구간 기록 없음": "no phase record",
+    "기타 %.1f": "other %.1f",
+    "턴 파일 %s": "turn file %s",
+    "원인: ": "cause: ",
+    "[5] 에이전트 압축 (서브에이전트 · Workflow 에이전트, 부모 세션별)": "[5] Agent compactions (subagents · Workflow agents, per parent session)",
+    "  해당하는 세션이 없습니다.%s": "  no such session.%s",
+    " (--no-subagents: 에이전트 기록은 읽지 않았습니다)": " (--no-subagents: agent transcripts were not read)",
+    "압축된 에이전트": "agents compacted",
+    "지시 파일 주입": "instruction-file injections",
+    "지시 파일": "instruction files",
+    "지시 파일 참조": "instruction-file refs",
+    "  훅의 처리: %s": "  hook actions: %s",
+    "  지시 파일: %s (new 새로 만듦 · existing 있던 파일을 다시 씀 · repaired 손상되어 다시 만듦 · bad 손상되었고 다시 만들지 못함)":
+        "  instruction files: %s (new created · existing reused · repaired damaged and rebuilt · bad damaged and not rebuilt)",
+    "  주입하지 못한 이유: %s": "  why nothing was injected: %s",
+    "  압축(훅)은 훅이 기록한 에이전트 압축 수, 압축(CLI)은 에이전트 기록(JSONL)의 압축 경계 수입니다. 둘이 다르면 훅이 압축을 놓친 것입니다.":
+        "  compactions (hook) is the agent compactions the hook recorded, compactions (CLI) the compaction boundaries in the "
+        "agent transcripts (JSONL). If they differ, the hook missed a compaction.",
+    "  참조 열은 서브에이전트 쪽 도구 호출만 셉니다.": "  the ref columns count only the subagents' own tool calls.",
+    "  훅 1.0.0이 기록만 하고 건너뛴 에이전트 압축(skip_agent): %d회 — 1.1.0부터 지시 파일을 주입합니다.":
+        "  agent compactions hook 1.0.0 only logged and skipped (skip_agent): %d — from 1.1.0 the instruction file is injected.",
+    "  --no-subagents: 에이전트 기록을 읽지 않았으므로 압축(CLI) · 압축된 에이전트 · 참조 열은 셀 수 없습니다(-).":
+        "  --no-subagents: agent transcripts were not read, so compactions (CLI), agents compacted and the ref columns cannot be counted (-).",
+    "  훅 기록 디렉터리가 없어 훅 쪽 열은 셀 수 없습니다(-).": "  there is no hook record directory, so the hook columns cannot be counted (-).",
+    # PHASES and COUNTERS labels, and the cause names built from them
+    "잠금": "lock", "읽기": "read", "쓰기": "write", "저장": "save", "렌더링": "render", "해제": "release",
+    "잠금 대기": "lock waits", "잠금 생성 거부": "lock create refused", "meta 읽기 재시도": "meta read retries",
+    "meta 교체 재시도": "meta replace retries", "직접 쓰기": "direct writes",
+    "%s 구간": "%s phase", "구간 밖(기타)": "outside the phases (other)",
+}
+
+
+def T(s):
+    """A report string in the language of the report being rendered."""
+    return EN.get(s, s) if REPORT_LANG == "en" else s
+
+
 
 def strings_of(value, out=None, depth=0):
     """Every string inside a tool input (nested dicts and lists included)."""
@@ -755,7 +881,7 @@ def fmt_bytes(n):
 
 
 def fmt_counts(d):
-    return ", ".join("%s %d" % (k, v) for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))) or "없음"
+    return ", ".join("%s %d" % (k, v) for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))) or T("없음")
 
 
 def table(rows, right=()):
@@ -780,135 +906,154 @@ def display_width(s):
     return w
 
 
-def render_text(rep):
+def render_text(rep, lang="ko"):
+    """The text report; lang "en" renders it in English (the JSON report has no language)."""
+    global REPORT_LANG
+    saved, REPORT_LANG = REPORT_LANG, lang
+    try:
+        return _render_text(rep)
+    finally:
+        REPORT_LANG = saved
+
+
+def _render_text(rep):
     m, tr, ref, hook = rep["meta"], rep["transcripts"], rep["references"], rep["hook"]
-    L = ["ctx-index 실사용 측정", ""]
-    L.append("대상: 트랜스크립트 %s" % ", ".join(m["projects"]))
-    L.append("      훅 기록 %s%s" % (hook["dir"], "" if hook["exists"] else " (없음)"))
-    L.append("기간: %s ~ %s" % (m["since"] or "처음", m["until"] or "지금"))
+    L = [T("ctx-index 실사용 측정"), ""]
+    L.append(T("대상: 트랜스크립트 %s") % ", ".join(m["projects"]))
+    L.append(T("      훅 기록 %s%s") % (hook["dir"], "" if hook["exists"] else T(" (없음)")))
+    L.append(T("기간: %s ~ %s") % (m["since"] or T("처음"), m["until"] or T("지금")))
     if m["subagents"]:
-        sub = "서브에이전트 트랜스크립트 %d개(Workflow 에이전트 %d개 포함)" % (tr["files"]["sub"], tr["files_workflow"])
+        sub = T("서브에이전트 트랜스크립트 %d개(Workflow 에이전트 %d개 포함)") % (tr["files"]["sub"], tr["files_workflow"])
     else:
-        sub = "서브에이전트 트랜스크립트 %d개 (제외함)" % tr["files"]["sub"]
-    L.append("읽은 파일: 메인 트랜스크립트 %d개, %s, 그 밖의 JSONL %d개(읽지 않음) · 세션 %d개"
+        sub = T("서브에이전트 트랜스크립트 %d개 (제외함)") % tr["files"]["sub"]
+    L.append(T("읽은 파일: 메인 트랜스크립트 %d개, %s, 그 밖의 JSONL %d개(읽지 않음) · 세션 %d개")
              % (tr["files"]["main"], sub, tr["files_other"], tr["sessions"]))
     ex = m.get("exclude")
     if ex:
-        L.append("제외: 이름이 %s인 디렉터리 %d개 · 그 안의 메인 트랜스크립트 %d개 · 훅 기록에서 뺀 세션 %d개"
+        L.append(T("제외: 이름이 %s인 디렉터리 %d개 · 그 안의 메인 트랜스크립트 %d개 · 훅 기록에서 뺀 세션 %d개")
                  % (", ".join(ex["patterns"]), ex["dirs"], ex["main_files"], ex["sessions"]))
-    L += ["", "[1] 도구 호출의 참조 횟수 (도구 호출 1건을 1회로 셈)"]
-    rows = [("", "메인", "서브에이전트", "합계")]
-    for label, key in (("턴 파일 (ctx-index/…/turns/)", "turns"), ("트랜스크립트 (.claude/projects/….jsonl)", "transcript"),
-                       ("ctx-index 기타 (meta.json 등)", "ctx_other"), ("에이전트 지시 파일 (ctx-index/…/agents/)", "agents")):
+    L += ["", T("[1] 도구 호출의 참조 횟수 (도구 호출 1건을 1회로 셈)")]
+    rows = [("", T("메인"), T("서브에이전트"), T("합계"))]
+    for label, key in ((T("턴 파일 (ctx-index/…/turns/)"), "turns"), (T("트랜스크립트 (.claude/projects/….jsonl)"), "transcript"),
+                       (T("ctx-index 기타 (meta.json 등)"), "ctx_other"), (T("에이전트 지시 파일 (ctx-index/…/agents/)"), "agents")):
         rows.append((label, ref[key]["main"], ref[key]["sub"], ref[key]["main"] + ref[key]["sub"]))
-    rows.append(("전체 도구 호출", tr["tool_calls"]["main"], tr["tool_calls"]["sub"], sum(tr["tool_calls"].values())))
+    rows.append((T("전체 도구 호출"), tr["tool_calls"]["main"], tr["tool_calls"]["sub"], sum(tr["tool_calls"].values())))
     L += table(rows, right=(1, 2, 3))
     wild = rep["references_detail"]["turns_by_wildcard"]
     if wild["main"] or wild["sub"]:
-        L.append("  턴 파일 중 경로에 turns가 없는 호출(**/*.md 같은 와일드카드, ctx-index 폴더를 대상으로 한 Grep): %d회"
-                 " (메인 %d · 서브에이전트 %d)" % (wild["main"] + wild["sub"], wild["main"], wild["sub"]))
-    L.append("  주입이 있었던 세션 %d개 중 턴 파일을 참조한 세션: %d개"
+        L.append(T("  턴 파일 중 경로에 turns가 없는 호출(**/*.md 같은 와일드카드, ctx-index 폴더를 대상으로 한 Grep): %d회"
+                 " (메인 %d · 서브에이전트 %d)") % (wild["main"] + wild["sub"], wild["main"], wild["sub"]))
+    L.append(T("  주입이 있었던 세션 %d개 중 턴 파일을 참조한 세션: %d개")
              % (rep["sessions_with_injection"], rep["sessions_with_injection_and_turns_reference"]))
-    L += ["", "[2] 도구별 참조 횟수 (메인 + 서브에이전트)"]
+    L += ["", T("[2] 도구별 참조 횟수 (메인 + 서브에이전트)")]
     if rep["by_tool"]:
-        rows = [("도구", "턴 파일", "트랜스크립트", "ctx-index 기타", "에이전트 지시 파일")]
+        rows = [(T("도구"), T("턴 파일"), T("트랜스크립트"), T("ctx-index 기타"), T("에이전트 지시 파일"))]
         order = sorted(rep["by_tool"].items(), key=lambda kv: (-sum(sum(v.values()) for v in kv[1].values()), kv[0]))
         for name, t in order:
             rows.append((name,) + tuple(t[c]["main"] + t[c]["sub"] for c in CATEGORIES))
         L += table(rows, right=(1, 2, 3, 4))
         if any(name.endswith("(text)") for name in rep["by_tool"]):
-            L.append("  (text): 쓰기 도구가 기록하는 본문에만 경로가 나온 호출입니다(문서 편집 등). 조회가 아닙니다.")
+            L.append(T("  (text): 쓰기 도구가 기록하는 본문에만 경로가 나온 호출입니다(문서 편집 등). 조회가 아닙니다."))
     else:
-        L.append("  참조한 도구 호출이 없습니다.")
-    L += ["", "[3] 세션별"]
+        L.append(T("  참조한 도구 호출이 없습니다."))
+    L += ["", T("[3] 세션별")]
     shown = [r for r in rep["sessions"]
              if r["ref_turns"] or r["ref_transcript"] or r["ref_ctx_other"] or r["ref_agents"] or r["in_ctx_index"]]
     if shown:
-        rows = [("세션", "턴", "압축(훅)", "압축(CLI)", "주입", "턴 파일 참조", "참조한 턴 파일", "트랜스크립트 참조", "오류")]
+        rows = [(T("세션"), T("턴"), T("압축(훅)"), T("압축(CLI)"), T("주입"), T("턴 파일 참조"), T("참조한 턴 파일"), T("트랜스크립트 참조"), T("오류"))]
         for r in shown:
             rows.append((r["session"][:36], r["turns"] if r["in_ctx_index"] else "-", r["compactions"] if r["in_ctx_index"] else "-",
                          r["compact_boundaries"] if r["in_transcripts"] else "-", r["injections"] if r["in_ctx_index"] else "-",
                          r["ref_turns"], r["turn_files_named"], r["ref_transcript"], r["errors"]))
         L += table(rows, right=(1, 2, 3, 4, 5, 6, 7, 8))
-        L.append("  압축(훅)은 훅이 기록한 압축 수, 압축(CLI)은 트랜스크립트의 압축 경계 수입니다. 둘이 다르면 훅이 압축을 놓친 것입니다.")
+        L.append(T("  압축(훅)은 훅이 기록한 압축 수, 압축(CLI)은 트랜스크립트의 압축 경계 수입니다. 둘이 다르면 훅이 압축을 놓친 것입니다."))
     else:
-        L.append("  해당하는 세션이 없습니다.")
-    L += ["", "[4] 훅 기록 (%s)" % hook["dir"]]
+        L.append(T("  해당하는 세션이 없습니다."))
+    L += ["", T("[4] 훅 기록 (%s)") % hook["dir"]]
     if not hook["exists"]:
-        L.append("  디렉터리가 없습니다. 훅이 등록되어 실행된 적이 있는지 확인하세요.")
+        L.append(T("  디렉터리가 없습니다. 훅이 등록되어 실행된 적이 있는지 확인하세요."))
     else:
-        L.append("  세션 %d개 · 턴 %d개(파일 %d개) · 저장 원문 %s · 답변 없는 턴 %d개"
+        L.append(T("  세션 %d개 · 턴 %d개(파일 %d개) · 저장 원문 %s · 답변 없는 턴 %d개")
                  % (hook["sessions"], hook["turns"], hook["turn_files"], fmt_bytes(hook["bytes"]), hook["unanswered"]))
-        L.append("  턴 종류: %s" % fmt_counts(hook["kinds"]))
-        L.append("  압축 %d회 · 주입 %d회 · 접기 단계: %s · 접힌 턴 합계 %d개"
+        L.append(T("  턴 종류: %s") % fmt_counts(hook["kinds"]))
+        L.append(T("  압축 %d회 · 주입 %d회 · 접기 단계: %s · 접힌 턴 합계 %d개")
                  % (hook["compactions"], hook["injections"], fmt_counts(hook["stages"]), hook["folded"]))
-        L.append("  가장 긴 주입문: %d자 (UTF-16 %d단위, 상한 6,000)" % (hook["max_chars"], hook["max_utf16"]))
-        L.append("  오류(errors.jsonl): %d건%s" % (hook["errors"], " — " + fmt_counts(hook["error_where"]) if hook["errors"] else ""))
-        L.append("  훅 호출(events.jsonl): %s" % fmt_counts(hook["events"]))
-        L.append("  처리 내용: %s" % fmt_counts(hook["actions"]))
+        L.append(T("  가장 긴 주입문: %d자 (UTF-16 %d단위, 상한 6,000)") % (hook["max_chars"], hook["max_utf16"]))
+        L.append(T("  오류(errors.jsonl): %d건%s") % (hook["errors"], " — " + fmt_counts(hook["error_where"]) if hook["errors"] else ""))
+        L.append(T("  훅 호출(events.jsonl): %s") % fmt_counts(hook["events"]))
+        L.append(T("  처리 내용: %s") % fmt_counts(hook["actions"]))
         if hook["answer_src"]:
-            L.append("  답변 출처: %s" % fmt_counts(hook["answer_src"]))
-        L.append("  agent_id가 있던 훅 입력: %d건" % hook["agent_inputs"])
+            L.append(T("  답변 출처: %s") % fmt_counts(hook["answer_src"]))
+        L.append(T("  agent_id가 있던 훅 입력: %d건") % hook["agent_inputs"])
         if hook["ms"]["n"]:
-            L.append("  훅 처리 시간(인터프리터 기동 제외): 중앙값 %.1fms · 95%% %.1fms · 최대 %.1fms (%d회)"
+            L.append(T("  훅 처리 시간(인터프리터 기동 제외): 중앙값 %.1fms · 95%% %.1fms · 최대 %.1fms (%d회)")
                      % (hook["ms"]["median"], hook["ms"]["p95"], hook["ms"]["max"], hook["ms"]["n"]))
             top_acts = sorted(hook["ms_by_act"].items(), key=lambda kv: (-kv[1]["n"], kv[0]))[:4]
-            L.append("  처리 내용별(호출이 많은 4개): " + " · ".join("%s 중앙값 %.1fms 최대 %.1fms (%d회)"
+            L.append(T("  처리 내용별(호출이 많은 4개): ") + " · ".join(T("%s 중앙값 %.1fms 최대 %.1fms (%d회)")
                                                      % (act, v["median"], v["max"], v["n"]) for act, v in top_acts))
             L += render_slow(hook["slow"])
         for version, n in sorted(hook["versions"].items()):
-            L.append("  훅 버전: %s (세션 %d개)" % (version, n))
+            L.append(T("  훅 버전: %s (세션 %d개)") % (version, n))
     L += render_agents(rep)
     notes = []
     if rep["writes_under_ctx_index"]:
-        notes.append("경고: 쓰기 도구가 ctx-index 아래를 대상으로 한 호출 %d건 (모델은 여기에 쓰지 않아야 합니다)" % len(rep["writes_under_ctx_index"]))
+        notes.append(T("경고: 쓰기 도구가 ctx-index 아래를 대상으로 한 호출 %d건 (모델은 여기에 쓰지 않아야 합니다)") % len(rep["writes_under_ctx_index"]))
         for w in rep["writes_under_ctx_index"][:10]:
-            notes.append("  - %s %s (세션 %s)" % (w["tool"], w["target"], w["session"][:8]))
+            notes.append(T("  - %s %s (세션 %s)") % (w["tool"], w["target"], w["session"][:8]))
     if tr["duplicates"]:
-        notes.append("여러 파일에 중복으로 들어 있던 도구 호출 %d건은 한 번만 셌습니다(fork한 세션 등)." % tr["duplicates"])
+        notes.append(T("여러 파일에 중복으로 들어 있던 도구 호출 %d건은 한 번만 셌습니다(fork한 세션 등).") % tr["duplicates"])
     if tr["bad_lines"] or hook["bad_lines"]:
-        notes.append("읽지 못한 줄: 트랜스크립트 %d줄, 훅 기록 %d줄 (건너뜀)" % (tr["bad_lines"], hook["bad_lines"]))
+        notes.append(T("읽지 못한 줄: 트랜스크립트 %d줄, 훅 기록 %d줄 (건너뜀)") % (tr["bad_lines"], hook["bad_lines"]))
     for u in tr["unreadable"][:5]:
-        notes.append("열지 못한 파일: %s" % u)
+        notes.append(T("열지 못한 파일: %s") % u)
     if not tr["files"]["main"] and not tr["files"]["sub"]:
-        notes.append("트랜스크립트를 찾지 못했습니다. --projects 로 위치를 지정하세요.")
+        notes.append(T("트랜스크립트를 찾지 못했습니다. --projects 로 위치를 지정하세요."))
     if tr["files_other"]:
-        notes.append("트랜스크립트가 아닌 JSONL %d개(Workflow 진행 기록 journal.jsonl 등)는 읽지 않았습니다." % tr["files_other"])
+        notes.append(T("트랜스크립트가 아닌 JSONL %d개(Workflow 진행 기록 journal.jsonl 등)는 읽지 않았습니다.") % tr["files_other"])
     if ex and not ex["dirs"]:
-        notes.append("--exclude: 이름이 %s인 디렉터리가 없습니다." % ", ".join(ex["patterns"]))
+        notes.append(T("--exclude: 이름이 %s인 디렉터리가 없습니다.") % ", ".join(ex["patterns"]))
     if notes:
-        L += ["", "[참고]"] + ["  " + n for n in notes]
+        L += ["", T("[참고]")] + ["  " + n for n in notes]
     return "\n".join(L) + "\n"
 
 
 CAUSES = dict(COUNTERS[:4] + tuple((k, label + " 구간") for k, label in PHASES) + (("other", "구간 밖(기타)"),))
 
 
+def cause_label(k):
+    if REPORT_LANG != "en":
+        return CAUSES.get(k, k)
+    labels = dict(COUNTERS[:4] + PHASES)
+    if k in labels:
+        return T(labels[k]) if k in dict(COUNTERS[:4]) else T("%s 구간") % T(labels[k])
+    return T("구간 밖(기타)") if k == "other" else k
+
+
 def render_slow(sl):
     """[4]: the calls over SLOW_MS."""
     if not sl["n"]:
-        return ["  %gms를 넘은 훅 호출: 없음" % sl["threshold"]]
+        return [T("  %gms를 넘은 훅 호출: 없음") % sl["threshold"]]
     c = sl["causes"]
-    L = ["  %gms를 넘은 훅 호출 %d회 · 구간 기록이 있는 호출 %d회(그중 %s)"
-         % (sl["threshold"], sl["n"], sl["with_ph"], " · ".join("%s %d회" % (label, c[k]) for k, label in COUNTERS)),
-         "  가장 느린 호출:"]
+    L = [T("  %gms를 넘은 훅 호출 %d회 · 구간 기록이 있는 호출 %d회(그중 %s)")
+         % (sl["threshold"], sl["n"], sl["with_ph"], " · ".join(T("%s %d회") % (T(label), c[k]) for k, label in COUNTERS)),
+         T("  가장 느린 호출:")]
     for d in sl["top"]:
-        parts = ["%.1fms" % d["ms"], d["ts"] or "시각 없음", d["session"][:8], "%s/%s" % (d["ev"], d["act"])]
+        parts = ["%.1fms" % d["ms"], d["ts"] or T("시각 없음"), d["session"][:8], "%s/%s" % (d["ev"], d["act"])]
         if not d["has_ph"]:
-            parts.append("구간 기록 없음(훅 1.0.0)" if d["v"] == "1.0.0" else "구간 기록 없음")
+            parts.append(T("구간 기록 없음(훅 1.0.0)") if d["v"] == "1.0.0" else T("구간 기록 없음"))
         else:
-            parts += ["%s %.1f" % (label, d["phases"][k]) for k, label in PHASES if k in d["phases"]]
+            parts += ["%s %.1f" % (T(label), d["phases"][k]) for k, label in PHASES if k in d["phases"]]
             if d["other"] is not None:
-                parts.append("기타 %.1f" % d["other"])
-            parts += ["%s %d회" % (label, d["counts"][k]) for k, label in COUNTERS if k in d["counts"]]
+                parts.append(T("기타 %.1f") % d["other"])
+            parts += [T("%s %d회") % (T(label), d["counts"][k]) for k, label in COUNTERS if k in d["counts"]]
             if d["mb"] is not None:
                 parts.append("meta.json %s" % fmt_bytes(d["mb"]))
             if d["tb"] is not None:
-                parts.append("턴 파일 %s" % fmt_bytes(d["tb"]))
+                parts.append(T("턴 파일 %s") % fmt_bytes(d["tb"]))
             if d["cpu"] is not None:
                 parts.append("cpu %.1fms" % d["cpu"])
             if d["cause"]:
-                parts.append("원인: " + CAUSES.get(d["cause"], d["cause"]))
+                parts.append(T("원인: ") + cause_label(d["cause"]))
         L.append("    " + " · ".join(parts))
     return L
 
@@ -916,33 +1061,33 @@ def render_slow(sl):
 def render_agents(rep):
     """[5]: the agents' own compactions, per parent session."""
     ag, m, hook = rep["agents"], rep["meta"], rep["hook"]
-    L = ["", "[5] 에이전트 압축 (서브에이전트 · Workflow 에이전트, 부모 세션별)"]
+    L = ["", T("[5] 에이전트 압축 (서브에이전트 · Workflow 에이전트, 부모 세션별)")]
     if not ag["sessions"]:
-        L.append("  해당하는 세션이 없습니다.%s" % ("" if m["subagents"] else " (--no-subagents: 에이전트 기록은 읽지 않았습니다)"))
+        L.append(T("  해당하는 세션이 없습니다.%s") % ("" if m["subagents"] else T(" (--no-subagents: 에이전트 기록은 읽지 않았습니다)")))
         return L
     dash = lambda v: "-" if v is None else v
-    rows = [("세션", "압축(훅)", "압축(CLI)", "압축된 에이전트", "지시 파일 주입", "지시 파일", "지시 파일 참조", "트랜스크립트 참조")]
+    rows = [(T("세션"), T("압축(훅)"), T("압축(CLI)"), T("압축된 에이전트"), T("지시 파일 주입"), T("지시 파일"), T("지시 파일 참조"), T("트랜스크립트 참조"))]
     for r in ag["sessions"]:
         h = r["in_ctx_index"]
         rows.append((r["session"][:36], r["hook_compactions"] if h else "-", dash(r["cli_boundaries"]), dash(r["agents_compacted"]),
                      r["injections"] if h else "-", r["files"] if h else "-", dash(r["ref_agents"]), dash(r["ref_transcript"])))
     L += table(rows, right=(1, 2, 3, 4, 5, 6, 7))
     if ag["acts"]:
-        L.append("  훅의 처리: %s" % fmt_counts(ag["acts"]))
+        L.append(T("  훅의 처리: %s") % fmt_counts(ag["acts"]))
     if ag["afile"]:
-        L.append("  지시 파일: %s (new 새로 만듦 · existing 있던 파일을 다시 씀 · repaired 손상되어 다시 만듦 · bad 손상되었고 다시 만들지 못함)"
+        L.append(T("  지시 파일: %s (new 새로 만듦 · existing 있던 파일을 다시 씀 · repaired 손상되어 다시 만듦 · bad 손상되었고 다시 만들지 못함)")
                  % fmt_counts(ag["afile"]))
     if ag["why"]:
-        L.append("  주입하지 못한 이유: %s" % fmt_counts(ag["why"]))
-    L.append("  압축(훅)은 훅이 기록한 에이전트 압축 수, 압축(CLI)은 에이전트 기록(JSONL)의 압축 경계 수입니다."
-             " 둘이 다르면 훅이 압축을 놓친 것입니다.")
-    L.append("  참조 열은 서브에이전트 쪽 도구 호출만 셉니다.")
+        L.append(T("  주입하지 못한 이유: %s") % fmt_counts(ag["why"]))
+    L.append(T("  압축(훅)은 훅이 기록한 에이전트 압축 수, 압축(CLI)은 에이전트 기록(JSONL)의 압축 경계 수입니다."
+             " 둘이 다르면 훅이 압축을 놓친 것입니다."))
+    L.append(T("  참조 열은 서브에이전트 쪽 도구 호출만 셉니다."))
     if ag["skipped_v100"]:
-        L.append("  훅 1.0.0이 기록만 하고 건너뛴 에이전트 압축(skip_agent): %d회 — 1.1.0부터 지시 파일을 주입합니다." % ag["skipped_v100"])
+        L.append(T("  훅 1.0.0이 기록만 하고 건너뛴 에이전트 압축(skip_agent): %d회 — 1.1.0부터 지시 파일을 주입합니다.") % ag["skipped_v100"])
     if not m["subagents"]:
-        L.append("  --no-subagents: 에이전트 기록을 읽지 않았으므로 압축(CLI) · 압축된 에이전트 · 참조 열은 셀 수 없습니다(-).")
+        L.append(T("  --no-subagents: 에이전트 기록을 읽지 않았으므로 압축(CLI) · 압축된 에이전트 · 참조 열은 셀 수 없습니다(-)."))
     if not hook["exists"]:
-        L.append("  훅 기록 디렉터리가 없어 훅 쪽 열은 셀 수 없습니다(-).")
+        L.append(T("  훅 기록 디렉터리가 없어 훅 쪽 열은 셀 수 없습니다(-)."))
     return L
 
 
@@ -966,6 +1111,7 @@ def main(argv=None):
     ap.add_argument("--no-subagents", action="store_true", help="leave subagent transcripts out")
     ap.add_argument("--json", action="store_true", help="print JSON instead of the text report")
     ap.add_argument("--out", help="write the report to this file as UTF-8 instead of printing it")
+    ap.add_argument("--lang", choices=("ko", "en"), default="ko", help="language of the text report (default: ko)")
     a = ap.parse_args(argv)
 
     for pat in a.exclude:
@@ -998,7 +1144,7 @@ def main(argv=None):
             "exclude": {"patterns": a.exclude, "dirs": skipped["dirs"], "main_files": skipped["main_files"],
                         "sessions": len(skip)} if a.exclude else None}
     rep = build_report(tx, ctx, meta)
-    text = json.dumps(rep, ensure_ascii=False, indent=1) + "\n" if a.json else render_text(rep)
+    text = json.dumps(rep, ensure_ascii=False, indent=1) + "\n" if a.json else render_text(rep, a.lang)
     if a.out:
         with open(a.out, "wb") as f:
             f.write(text.encode("utf-8"))

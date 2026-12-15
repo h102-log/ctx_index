@@ -2964,6 +2964,228 @@ class Recovery(HookCase):
         self.assertEqual([line.split(" ")[0] for line in body], ["9998.md", "9999.md", "10000.md", "10001.md", "10002.md"])
 
 
+# =============================================================================== phase 6: English mode
+EN_TURN_LINE = re.compile(r"^\d{4,}\.md \d+\.\d(KB|MB) \| .* → .*$")
+EN_FOLD_LINE = re.compile(r"^\d{4,}\.md(~\d{4,}\.md)? \d+\.\d(KB|MB) \((\d+ turns )?folded\)$")
+
+
+class EnglishMode(HookCase):
+    """Phase 6 (docs/phase6-report.md): "--lang=en" after the hook path makes the index, the section
+    names of new turn files and the agent pointer English. Korean stays the default and byte for byte
+    what it was; either language reads the files the other wrote."""
+
+    def feed(self, payload, lang="en"):
+        return ci.handle(payload, lang)
+
+    def script(self, lang="en", n=3, sid=SID):
+        for i in range(1, n + 1):
+            self.assertIsNone(self.feed(ups("Question %d about the retry logic" % i, "p%d" % i, sid), lang))
+            self.assertIsNone(self.feed(stop("Answer %d: the retry stays at three attempts." % i, "p%d" % i, sid), lang))
+
+    def index(self, lang="en", sid=SID):
+        return context_of(self.feed(session_start(sid=sid), lang))
+
+    # -- the fixed texts
+    def test_e_english_fixed_texts_are_pinned_and_quoted_in_the_report(self):
+        with open(os.path.join(S.REPO, "docs", "phase6-report.md"), "rb") as f:
+            report = f.read().decode("utf-8")
+        self.assertIn('**영어 고정 머리말**: "%s"' % ci.HEADER_EN, report)
+        self.assertIn('**영어 에이전트 고정 문구**: "%s"' % ci.AGENT_HEADER_EN, report)
+        self.assertEqual(S.hashlib.sha256(ci.HEADER_EN.encode("utf-8")).hexdigest(),
+                         "86ffa74131cd148f8fb1e1c87720d3eb6ebce844f7dd130eb052d1469eac5654")
+        self.assertEqual(S.hashlib.sha256(ci.AGENT_HEADER_EN.encode("utf-8")).hexdigest(),
+                         "53c91fcba23721aca01031ce437203babfaffb74464fcb80d34632771e71d704")
+        self.assertEqual((ci.text_of("ko", "header"), ci.text_of("ko", "agent_header")), (ci.HEADER, ci.AGENT_HEADER))
+        self.assertEqual((ci.text_of("en", "header"), ci.text_of("en", "agent_header")), (ci.HEADER_EN, ci.AGENT_HEADER_EN))
+        self.assertEqual(sorted(ci.TEXTS["ko"]), sorted(ci.TEXTS["en"]))
+        for key, ko in ci.TEXTS["ko"].items():               # same placeholders, so neither language can break a format
+            self.assertEqual(re.findall(r"%0?\d*[sd]", ko), re.findall(r"%0?\d*[sd]", ci.TEXTS["en"][key]), key)
+        for en in ci.TEXTS["en"].values():
+            self.assertFalse(re.search("[가-힣]", en), en)
+
+    def test_e_language_argument(self):
+        for args, want in (([], "ko"), (["--lang=en"], "en"), (["--lang=EN"], "en"), (["--lang=ko"], "ko"),
+                           (["--lang=fr"], "ko"), (["--lang="], "ko"), (["--lang", "en"], "ko"), (["x", "--lang=en"], "en"),
+                           (["--lang=en", "--lang=ko"], "en"), ([None, 3], "ko")):
+            self.assertEqual(ci.lang_from_argv(args), want, args)
+        self.assertEqual(ci.text_of("fr", "sec_answer"), ci.SEC_ANSWER)
+
+    # -- the index
+    def test_e_index_shape(self):
+        self.script()
+        text = self.index()
+        lines = text.split("\n")
+        turns_dir = os.path.join(self.sb.sdir(SID), "turns")
+        self.assertEqual(lines[:3], [ci.HEADER_EN, "Directory: %s (3 turns)" % turns_dir, "Format: file size | request → answer"])
+        self.assertEqual(lines[3:], ["0001.md 0.1KB | Question 1 about the retry logic → Answer 1: the retry stays at three attempts.",
+                                     "0002.md 0.1KB | Question 2 about the retry logic → Answer 2: the retry stays at three attempts.",
+                                     "0003.md 0.1KB | Question 3 about the retry logic → Answer 3: the retry stays at three attempts."])
+        self.assertLessEqual(ci.ulen(text), LIMIT)
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_e_one_turn_and_the_status_marks(self):
+        self.feed(ups("", "p1"))
+        self.assertEqual(self.index().split("\n")[1:], ["Directory: %s (1 turn)" % os.path.join(self.sb.sdir(SID), "turns"),
+                                                        "Format: file size | request → answer",
+                                                        "0001.md 0.0KB | (empty request) → (no answer/interrupted)"])
+        self.feed(stop("done", "p1"))
+        self.feed(ups("<task-notification><summary>build finished</summary></task-notification>", "p2"))
+        lines = context_of(self.feed(session_start(pid="p2"))).split("\n")
+        self.assertEqual(lines[4], "0002.md 0.1KB | [task notification] build finished → (in progress)")
+        self.feed(stop("An answer that arrived without its request", "p3"))      # no request anywhere to recover
+        self.assertIn("| (request not recorded) → An answer that arrived without its request", self.index())
+
+    def test_e_folding_marks_and_the_cap(self):
+        turns = S.make_turns(400, seed=7)
+        for lang in ("ko", "en"):
+            text, info = ci.render_index(turns, None, S.WIN_DIR, lang=lang)
+            self.assertLessEqual(ci.ulen(text), LIMIT)
+            self.assertNotEqual(info["stage"], "full")
+            if lang == "en":
+                lines = text.split("\n")
+                self.assertEqual(lines[0], ci.HEADER_EN)
+                self.assertEqual(lines[2], "Format: file size | request → answer · 'folded' marks runs whose previews are left "
+                                           "out; the files are still there")
+                folds = [line for line in lines[3:] if not EN_TURN_LINE.match(line)]
+                self.assertTrue(folds)
+                for line in folds:
+                    self.assertRegex(line, EN_FOLD_LINE)
+        rnd = random.Random(6)
+        for case in range(300):
+            n = rnd.randint(1, 900)
+            turns = S.make_turns(n, seed=case, small_ratio=rnd.random())
+            prev = None if rnd.random() < 0.4 else {"last_turn": rnd.randint(0, n), "last_open": rnd.random() < 0.3}
+            text, info = ci.render_index(turns, prev, S.WIN_DIR, lang="en")
+            self.assertLessEqual(max(len(text), ci.ulen(text)), LIMIT, (case, n, info))
+            self.assertTrue(text.startswith(ci.HEADER_EN + "\nDirectory: "))
+            for line in text.split("\n")[3:]:
+                self.assertTrue(EN_TURN_LINE.match(line) or EN_FOLD_LINE.match(line), line)
+
+    def test_e_korean_output_is_what_it_was(self):
+        """The default and an explicit "ko" (or an unknown language) render the same bytes, which the rest
+        of this suite pins against the prototype and the lab captures."""
+        turns = S.make_turns(300, seed=3)
+        for prev in (None, {"last_turn": 250, "last_open": False}):
+            base = ci.render_index(turns, prev, S.WIN_DIR)
+            self.assertEqual(ci.render_index(turns, prev, S.WIN_DIR, lang="ko"), base)
+            self.assertEqual(ci.render_index(turns, prev, S.WIN_DIR, lang="fr"), base)
+            self.assertNotEqual(ci.render_index(turns, prev, S.WIN_DIR, lang="en")[0], base[0])
+        self.script(lang="ko")
+        self.assertTrue(self.index(lang="ko").startswith(ci.HEADER + "\n디렉터리: "))
+        self.assertEqual([e.get("lang") for e in self.sb.events(SID)], [None] * 7)        # no key in Korean records
+
+    # -- turn files
+    def test_e_turn_file_sections(self):
+        self.feed(ups("First request", "p1"))
+        self.feed(ups("Typed while it was running", "p1"))
+        self.feed(stop("First answer", "p1"))
+        self.feed(stop("More of the answer", "p1"))
+        text = self.sb.turn_text(SID, 1)
+        heads = re.findall(r"\n## ◇ ([^·\n]+) · ", text)
+        self.assertEqual(heads, ["Request", "Additional request (typed during work)", "Answer", "Answer (continued 2)"])
+        self.assertEqual([label for label, _body in self.sb.sections(SID, 1)], ["요청", "추가 요청", "답변", "답변"])
+        self.assertEqual([body for _label, body in self.sb.sections(SID, 1)],
+                         [b"First request", b"Typed while it was running", b"First answer", b"More of the answer"])
+        self.assertEqual(self.sb.events(SID)[0]["lang"], "en")
+
+    def test_e_request_recovered_from_the_transcript(self):
+        tp = os.path.join(self.sb.root, SID + ".jsonl")
+        S.write_transcript(tp, [S.tx_user("First question", "prompt-A"), S.tx_assistant("First answer", "m1"),
+                                S.tx_user("A request that never reached the hook", "prompt-B"), S.tx_assistant("Answer to it", "m2")])
+        self.feed(ups("First question", "prompt-A", transcript_path=tp))
+        self.feed(stop("First answer", "prompt-A", transcript_path=tp))
+        self.feed(stop("Answer to it", "prompt-B", transcript_path=tp))
+        self.assertEqual(re.findall(r"\n## ◇ ([^·\n]+) · ", self.sb.turn_text(SID, 2)),
+                         ["Request (recovered from the transcript)", "Answer"])
+        self.assertEqual(self.sb.turns(SID)[1]["req"], "A request that never reached the hook")
+
+    def test_e_a_session_that_switched_language_reads_back_in_both(self):
+        """Turns written in Korean, then in English (the registration changed between two sessions'
+        lifetimes, or by hand): the index lists them all and meta.json rebuilds from both kinds of file."""
+        self.feed(ups("한국어 요청", "p1"), "ko")
+        self.feed(stop("한국어 답변", "p1"), "ko")
+        self.feed(ups("English request", "p2"))
+        self.feed(ups("typed during work", "p2"))
+        self.feed(stop("English answer", "p2"))
+        want = ["0001.md 0.1KB | 한국어 요청 → 한국어 답변", "0002.md 0.1KB | English request (+1) → English answer"]
+        for lang in ("en", "ko"):
+            os.remove(os.path.join(self.sb.sdir(SID), "meta.json"))
+            self.assertEqual(self.index(lang).split("\n")[3:5], want, lang)
+            self.feed(ups("next question in %s" % lang, "next-" + lang), lang)          # saves the rebuilt meta.json
+            t1, t2 = self.sb.turns(SID)[:2]
+            self.assertEqual((t1["kind"], t1["req"], t1["ans"]), ("rebuilt", "한국어 요청", "한국어 답변"))
+            self.assertEqual((t2["kind"], t2["req"], t2["ans"], t2["nreq"], t2["nans"]),
+                             ("rebuilt", "English request", "English answer", 2, 1))
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_e_a_quoted_section_head_in_the_body_does_not_split_it(self):
+        body = "Here is that file:\n\n## ◇ Answer · 2026-12-15T10:00:00+09:00 · 3B\n\nabc\n\n## ◇ 요청 · x · 1B\n\nq"
+        self.feed(ups("show me the file", "p1"))
+        self.feed(stop(body, "p1"))
+        self.assertEqual(self.sb.sections(SID, 1), [("요청", b"show me the file"), ("답변", body.encode("utf-8"))])
+
+    # -- nothing but the compaction injects, in English as well
+    def test_e_prompt_and_stop_print_nothing_from_the_command_line(self):
+        def run(payload):
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return subprocess.run([sys.executable, S.HOOK, "--lang=en"], input=data, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=dict(os.environ, CTX_INDEX_DIR=self.sb.base), timeout=120)
+        for payload in (ups("요청 🙂 request", "p1"), stop("answer", "p1"), ups("second", "p2"), stop(None, "p2")):
+            cp = run(payload)
+            self.assertEqual((cp.returncode, cp.stdout, cp.stderr), (0, b"", b""))
+        cp = run(session_start())
+        self.assertEqual((cp.returncode, cp.stderr), (0, b""))
+        self.assertEqual(cp.stdout, cp.stdout.decode("ascii").encode("ascii"))     # ASCII-escaped JSON
+        text = context_of(cp.stdout.strip())
+        self.assertTrue(text.startswith(ci.HEADER_EN + "\n"))
+        self.assertIn("0001.md 0.1KB | 요청 🙂 request → answer", text)
+        self.assertEqual(set(e.get("lang") for e in self.sb.events(SID)), {"en"})
+        cp = subprocess.run([sys.executable, S.HOOK, "--lang=xx"], input=json.dumps(session_start()).encode("utf-8"),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ, CTX_INDEX_DIR=self.sb.base))
+        self.assertTrue(context_of(cp.stdout.strip()).startswith(ci.HEADER + "\n"))     # an unknown language is Korean
+        self.assertEqual(self.sb.all_errors(), [])
+
+    # -- agents
+    def agent_setup(self):
+        main_tp = os.path.join(self.sb.root, "proj", SID + ".jsonl")
+        os.makedirs(os.path.dirname(main_tp))
+        S.write_transcript(main_tp, [S.tx_user("main question", "p1")])
+        S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("Agent task: check the retry logic.\nKeep the 30s timeout."))
+        return main_tp, os.path.join(self.sb.sdir(SID), "agents", "agent-%s.md" % S.AID)
+
+    def test_e_agent_pointer_and_file(self):
+        main_tp, path = self.agent_setup()
+        text = context_of(self.feed(S.agent_compact(main_tp)))
+        head, line = text.split("\n")
+        self.assertEqual(head, ci.AGENT_HEADER_EN)
+        self.assertEqual(line, "File: %s (0.1KB) | Agent task: check the retry logic. Keep the 30s timeout." % path)
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertRegex(data.decode("utf-8"), r"\A<!-- ctx-index \| agent %s \| session %s \| type general-purpose -->\n"
+                                               r"\n## ◇ Request · [^\n]+ · 56B\n\nAgent task: check" % (S.AID, SID))
+        self.assertEqual(ci.parse_turn_file(data)[1][0][0], "요청")
+        self.assertEqual(sorted(os.listdir(self.sb.sdir(SID))), ["agents", "events.jsonl"])
+        self.assertEqual(self.sb.all_errors(), [])
+
+    def test_e_agent_files_are_reused_across_languages(self):
+        main_tp, path = self.agent_setup()
+        for first, second in (("en", "ko"), ("ko", "en")):
+            if os.path.exists(path):
+                os.remove(path)
+            self.feed(S.agent_compact(main_tp), first)
+            with open(path, "rb") as f:
+                before = f.read()
+            os.remove(S.agent_transcript_path(main_tp))                      # reuse must not need the transcript
+            text = context_of(self.feed(S.agent_compact(main_tp), second))
+            self.assertEqual(text.split("\n")[0], ci.text_of(second, "agent_header"))
+            self.assertEqual(self.sb.events(SID)[-1]["afile"], "existing")
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), before)
+            S.write_transcript(S.agent_transcript_path(main_tp), S.agent_rows("Agent task: check the retry logic.\nKeep the 30s timeout."))
+        self.assertIsNone(ci.agent_sections(before.replace("## ◇ 요청 ·".encode("utf-8"), b"## \xe2\x97\x87 Answer \xc2\xb7"), S.AID))
+        self.assertEqual(self.sb.all_errors(), [])
+
+
 # =============================================================================== parity with the lab prototype
 @unittest.skipUnless(os.path.isfile(S.PROTO), "lab/proto/ctx_proto.py is not present")
 class PrototypeParity(unittest.TestCase):
