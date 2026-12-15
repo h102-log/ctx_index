@@ -231,7 +231,7 @@
 
 ## 7. Windows PC에서 실행할 명령
 
-저장소 루트에서 실행합니다. 자세한 기대 결과는 [README의 Windows 확인 절차](../README.md#windows-확인-절차)에 있습니다.
+저장소 루트에서 실행합니다. 자세한 기대 결과는 [⑤ 보고서 12절](phase5-report.md#12-적용과-windows-pc에서-할-일)에 있습니다(README의 Windows 확인 절차는 README를 다시 쓰며 빼고 그 결과를 README의 "검증 현황"에 옮겼습니다).
 
 | 순서 | 명령 | 확인할 것 |
 |---|---|---|
